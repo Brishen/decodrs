@@ -1,0 +1,589 @@
+// Fused glue kernels of the gemma4 forward pass: each does in one launch
+// what a sequence of primitive kernels does (see the default bodies of
+// Backend::norm_add_norm, Backend::attn_prep, Backend::geglu_rows), with
+// the same arithmetic in the same order as those kernels.
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+
+// per-warp partial sums of the two norms of g4_tail: [32 f32] each
+.shared .align 4 .b8 g4t_sm[256];
+
+// ---------------------------------------------------------------------
+// g4_tail(t, x, h, w1, w2, dim, eps, s): the end of a residual branch,
+// one CTA per token row g (rows are `dim` wide):
+//   n1   = t * rsqrt(mean(t^2) + eps) * w1          (group_norm's arithmetic)
+//   x    = (x + n1) * s
+//   h    = x * rsqrt(mean(x^2) + eps) * w2          if h != 0
+// Threads stride the row; warps reduce by butterfly shuffle and meet in
+// shared memory, exactly as group_norm does with the same block size.
+//
+// In decode this kernel runs 96 times per token and is latency-bound: x,
+// w1 and w2 are cold (megabytes of weights went through the caches since
+// they were last used), and three passes that each start with loads are
+// three memory round trips. When a thread has at most four elements
+// (dim <= 4 * ntid: every launch of the forward pass) it therefore
+// requests all of them, from all four arrays, before the first pass and
+// keeps them in registers: one round trip. The arithmetic and its order
+// are those of the loops (kept for wider rows).
+// ---------------------------------------------------------------------
+.visible .entry g4_tail(
+    .param .u64 p_t, .param .u64 p_x, .param .u64 p_h, .param .u64 p_w1, .param .u64 p_w2,
+    .param .u32 p_dim, .param .f32 p_eps, .param .f32 p_s)
+{
+    .reg .pred %p, %hash, %e<4>, %eh<4>;
+    .reg .b32 %me, %T, %dim, %g, %i, %r, %t, %nw;
+    .reg .b64 %pt, %px, %ph, %w1, %w2, %off, %row, %a, %b, %c, %step;
+    .reg .f32 %ss, %f, %ft, %eps, %sc, %fw, %fs, %fx, %fdim;
+    .reg .f32 %vt<4>, %vx<4>, %va<4>, %vb<4>;
+
+    ld.param.u64 %pt, [p_t];
+    ld.param.u64 %px, [p_x];
+    ld.param.u64 %ph, [p_h];
+    ld.param.u64 %w1, [p_w1];
+    ld.param.u64 %w2, [p_w2];
+    ld.param.u32 %dim, [p_dim];
+    ld.param.f32 %eps, [p_eps];
+    ld.param.f32 %fs, [p_s];
+    mov.u32 %me, %tid.x;
+    mov.u32 %T, %ntid.x;
+    mov.u32 %g, %ctaid.x;
+    mul.lo.u32 %t, %g, %dim;
+    mul.wide.u32 %row, %t, 4;
+    add.u64 %pt, %pt, %row;
+    add.u64 %px, %px, %row;
+    setp.ne.u64 %hash, %ph, 0;
+    add.u64 %ph, %ph, %row;
+    mul.wide.u32 %step, %T, 4;
+    mul.wide.u32 %off, %me, 4;       // my first element
+    cvt.rn.f32.u32 %fdim, %dim;
+    shr.u32 %nw, %T, 5;
+    shl.b32 %t, %T, 2;
+    setp.gt.u32 %p, %dim, %t;
+    @%p bra L_wide;
+
+    // ==== at most four elements per thread: everything requested at once ====
+    add.u64 %a, %pt, %off;
+    add.u64 %b, %px, %off;
+    add.u64 %c, %w1, %off;
+    add.u64 %row, %w2, %off;
+    mov.u32 %i, %me;
+#rep j 0 4
+    setp.lt.u32 %e$(j), %i, %dim;
+    and.pred %eh$(j), %e$(j), %hash;
+    mov.f32 %vt$(j), 0f00000000;
+    mov.f32 %vx$(j), 0f00000000;
+    mov.f32 %va$(j), 0f00000000;
+    mov.f32 %vb$(j), 0f00000000;
+    @%e$(j) ld.global.f32 %vt$(j), [%a];
+    @%e$(j) ld.global.f32 %vx$(j), [%b];
+    @%e$(j) ld.global.f32 %va$(j), [%c];
+    @%eh$(j) ld.global.f32 %vb$(j), [%row];
+    add.u64 %a, %a, %step;
+    add.u64 %b, %b, %step;
+    add.u64 %c, %c, %step;
+    add.u64 %row, %row, %step;
+    add.u32 %i, %i, %T;
+#endrep
+    // ---- sum of squares of t over my slice
+    mov.f32 %ss, 0f00000000;
+#rep j 0 4
+    @%e$(j) fma.rn.f32 %ss, %vt$(j), %vt$(j), %ss;
+#endrep
+    #WARPSUM %ss, %r, %ft
+    shr.u32 %t, %me, 5;
+    shl.b32 %t, %t, 2;
+    mov.u32 %r, g4t_sm;
+    add.u32 %t, %t, %r;
+    st.shared.f32 [%t], %ss;
+    bar.sync 0;
+    mov.f32 %ss, 0f00000000;
+    mov.u32 %i, 0;
+Lf1_ws:
+    ld.shared.f32 %f, [%r];
+    add.f32 %ss, %ss, %f;
+    add.u32 %r, %r, 4;
+    add.u32 %i, %i, 1;
+    setp.lt.u32 %p, %i, %nw;
+    @%p bra Lf1_ws;
+    div.rn.f32 %ss, %ss, %fdim;
+    add.f32 %ss, %ss, %eps;
+    sqrt.rn.f32 %ss, %ss;
+    rcp.rn.f32 %sc, %ss;
+    // ---- x = (x + t * sc * w1) * s, and the sum of squares of the new x
+    mov.f32 %ss, 0f00000000;
+    add.u64 %b, %px, %off;
+#rep j 0 4
+    mul.rn.f32 %f, %vt$(j), %sc;
+    mul.rn.f32 %f, %f, %va$(j);
+    add.rn.f32 %vx$(j), %vx$(j), %f;
+    mul.rn.f32 %vx$(j), %vx$(j), %fs;
+    @%e$(j) st.global.f32 [%b], %vx$(j);
+    @%e$(j) fma.rn.f32 %ss, %vx$(j), %vx$(j), %ss;
+    add.u64 %b, %b, %step;
+#endrep
+    @!%hash bra L_done;
+    #WARPSUM %ss, %r, %ft
+    shr.u32 %t, %me, 5;
+    shl.b32 %t, %t, 2;
+    mov.u32 %r, g4t_sm;
+    add.u32 %r, %r, 128;
+    add.u32 %t, %t, %r;
+    st.shared.f32 [%t], %ss;
+    bar.sync 0;
+    mov.f32 %ss, 0f00000000;
+    mov.u32 %i, 0;
+Lf2_ws:
+    ld.shared.f32 %f, [%r];
+    add.f32 %ss, %ss, %f;
+    add.u32 %r, %r, 4;
+    add.u32 %i, %i, 1;
+    setp.lt.u32 %p, %i, %nw;
+    @%p bra Lf2_ws;
+    div.rn.f32 %ss, %ss, %fdim;
+    add.f32 %ss, %ss, %eps;
+    sqrt.rn.f32 %ss, %ss;
+    rcp.rn.f32 %sc, %ss;
+    // ---- h = x * sc * w2
+    add.u64 %b, %ph, %off;
+#rep j 0 4
+    mul.rn.f32 %f, %vx$(j), %sc;
+    mul.rn.f32 %f, %f, %vb$(j);
+    @%e$(j) st.global.f32 [%b], %f;
+    add.u64 %b, %b, %step;
+#endrep
+    ret;
+
+L_wide:
+    // ---- sum of squares of t over my slice
+    mov.f32 %ss, 0f00000000;
+    mov.u32 %i, %me;
+    add.u64 %a, %pt, %off;
+    setp.ge.u32 %p, %i, %dim;
+    @%p bra L1_done;
+L1:
+    ld.global.f32 %f, [%a];
+    fma.rn.f32 %ss, %f, %f, %ss;
+    add.u64 %a, %a, %step;
+    add.u32 %i, %i, %T;
+    setp.lt.u32 %p, %i, %dim;
+    @%p bra L1;
+L1_done:
+    #WARPSUM %ss, %r, %ft
+    shr.u32 %t, %me, 5;
+    shl.b32 %t, %t, 2;
+    mov.u32 %r, g4t_sm;
+    add.u32 %t, %t, %r;
+    st.shared.f32 [%t], %ss;
+    bar.sync 0;
+    mov.f32 %ss, 0f00000000;
+    mov.u32 %i, 0;
+L1_ws:
+    ld.shared.f32 %f, [%r];
+    add.f32 %ss, %ss, %f;
+    add.u32 %r, %r, 4;
+    add.u32 %i, %i, 1;
+    setp.lt.u32 %p, %i, %nw;
+    @%p bra L1_ws;
+    div.rn.f32 %ss, %ss, %fdim;
+    add.f32 %ss, %ss, %eps;
+    sqrt.rn.f32 %ss, %ss;
+    rcp.rn.f32 %sc, %ss;
+
+    // ---- x = (x + t * sc * w1) * s, and the sum of squares of the new x
+    mov.f32 %ss, 0f00000000;
+    mov.u32 %i, %me;
+    add.u64 %a, %pt, %off;
+    add.u64 %b, %px, %off;
+    add.u64 %c, %w1, %off;
+    setp.ge.u32 %p, %i, %dim;
+    @%p bra L2_done;
+L2:
+    ld.global.f32 %f, [%a];
+    mul.rn.f32 %f, %f, %sc;
+    ld.global.f32 %fw, [%c];
+    mul.rn.f32 %f, %f, %fw;
+    ld.global.f32 %fx, [%b];
+    add.rn.f32 %fx, %fx, %f;
+    mul.rn.f32 %fx, %fx, %fs;
+    st.global.f32 [%b], %fx;
+    fma.rn.f32 %ss, %fx, %fx, %ss;
+    add.u64 %a, %a, %step;
+    add.u64 %b, %b, %step;
+    add.u64 %c, %c, %step;
+    add.u32 %i, %i, %T;
+    setp.lt.u32 %p, %i, %dim;
+    @%p bra L2;
+L2_done:
+    @!%hash bra L_done;
+    #WARPSUM %ss, %r, %ft
+    shr.u32 %t, %me, 5;
+    shl.b32 %t, %t, 2;
+    mov.u32 %r, g4t_sm;
+    add.u32 %r, %r, 128;
+    add.u32 %t, %t, %r;
+    st.shared.f32 [%t], %ss;
+    bar.sync 0;
+    mov.f32 %ss, 0f00000000;
+    mov.u32 %i, 0;
+L2_ws:
+    ld.shared.f32 %f, [%r];
+    add.f32 %ss, %ss, %f;
+    add.u32 %r, %r, 4;
+    add.u32 %i, %i, 1;
+    setp.lt.u32 %p, %i, %nw;
+    @%p bra L2_ws;
+    div.rn.f32 %ss, %ss, %fdim;
+    add.f32 %ss, %ss, %eps;
+    sqrt.rn.f32 %ss, %ss;
+    rcp.rn.f32 %sc, %ss;
+
+    // ---- h = x * sc * w2
+    mov.u32 %i, %me;
+    add.u64 %a, %px, %off;
+    add.u64 %b, %ph, %off;
+    add.u64 %c, %w2, %off;
+    setp.ge.u32 %p, %i, %dim;
+    @%p bra L_done;
+L3:
+    ld.global.f32 %f, [%a];
+    mul.rn.f32 %f, %f, %sc;
+    ld.global.f32 %fw, [%c];
+    mul.rn.f32 %f, %f, %fw;
+    st.global.f32 [%b], %f;
+    add.u64 %a, %a, %step;
+    add.u64 %b, %b, %step;
+    add.u64 %c, %c, %step;
+    add.u32 %i, %i, %T;
+    setp.lt.u32 %p, %i, %dim;
+    @%p bra L3;
+L_done:
+    ret;
+}
+
+// ---------------------------------------------------------------------
+// g4_attn_prep(q, k, v, qw, kw, cs, kd, vd, nh, nkv, hd, nrot, eps):
+// what sits between the q / k / v projections and attention. Grid
+// (nh + 2 nkv, n_tok), one warp per CTA = one head of one token:
+//   CTA s < nh           q head s:    q = rope(rms_hd(q; qw)), f32 in place
+//   nh <= s < nh + nkv   k head:      kd = f16(rope(rms_hd(k; kw)))
+//   else                 v head:      vd = f16(rms_hd(v))       (no weight, no rope)
+// rms_hd is group_norm's arithmetic (lanes stride the head, one butterfly
+// reduction), rope the `rope` kernel's: pairs (i, i + nrot/2), (c, s) =
+// cs[tok][i]. Elements at and beyond nrot are normed only.
+// ---------------------------------------------------------------------
+.visible .entry g4_attn_prep(
+    .param .u64 p_q, .param .u64 p_k, .param .u64 p_v, .param .u64 p_qw, .param .u64 p_kw,
+    .param .u64 p_cs, .param .u64 p_kd, .param .u64 p_vd,
+    .param .u32 p_nh, .param .u32 p_nkv, .param .u32 p_hd, .param .u32 p_nrot, .param .f32 p_eps)
+{
+    .reg .pred %p, %isq, %hasw;
+    .reg .b32 %lane, %s, %tok, %nh, %nkv, %hd, %half, %nrot, %i, %r, %t, %j;
+    .reg .b64 %src, %w, %cs, %dst, %off, %hoff, %a, %a1, %wa, %ca, %da;
+    .reg .f32 %ss, %f, %ft, %eps, %sc, %f0, %f1, %fw, %fc, %fsn, %o0, %o1, %fhd;
+    .reg .b16 %h16;
+
+    ld.param.u64 %cs, [p_cs];
+    ld.param.u32 %nh, [p_nh];
+    ld.param.u32 %nkv, [p_nkv];
+    ld.param.u32 %hd, [p_hd];
+    ld.param.u32 %nrot, [p_nrot];
+    ld.param.f32 %eps, [p_eps];
+    mov.u32 %lane, %tid.x;
+    mov.u32 %s, %ctaid.x;
+    mov.u32 %tok, %ctaid.y;
+    // this token's cos/sin row: tok * (nrot/2) pairs of 8 bytes
+    mul.lo.u32 %t, %tok, %nrot;
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %cs, %cs, %off;
+
+    setp.lt.u32 %isq, %s, %nh;
+    @%isq bra L_q;
+    sub.u32 %j, %s, %nh;
+    setp.lt.u32 %p, %j, %nkv;
+    @%p bra L_k;
+    // v head
+    sub.u32 %j, %j, %nkv;
+    mad.lo.u32 %t, %tok, %nkv, %j;
+    mul.lo.u32 %t, %t, %hd;
+    ld.param.u64 %src, [p_v];
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %src, %src, %off;
+    ld.param.u64 %dst, [p_vd];
+    mul.wide.u32 %off, %t, 2;
+    add.u64 %dst, %dst, %off;
+    mov.u64 %w, 0;
+    mov.u32 %nrot, 0;
+    bra L_go;
+L_k:
+    mad.lo.u32 %t, %tok, %nkv, %j;
+    mul.lo.u32 %t, %t, %hd;
+    ld.param.u64 %src, [p_k];
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %src, %src, %off;
+    ld.param.u64 %dst, [p_kd];
+    mul.wide.u32 %off, %t, 2;
+    add.u64 %dst, %dst, %off;
+    ld.param.u64 %w, [p_kw];
+    bra L_go;
+L_q:
+    mad.lo.u32 %t, %tok, %nh, %s;
+    mul.lo.u32 %t, %t, %hd;
+    ld.param.u64 %src, [p_q];
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %src, %src, %off;
+    mov.u64 %dst, %src;
+    ld.param.u64 %w, [p_qw];
+L_go:
+    setp.ne.u64 %hasw, %w, 0;
+    shr.u32 %half, %nrot, 1;
+    mul.wide.u32 %hoff, %half, 4;    // bytes from x[i] to x[i + half]
+
+    // ---- sum of squares of the head
+    mov.f32 %ss, 0f00000000;
+    mov.u32 %i, %lane;
+    mul.wide.u32 %off, %lane, 4;
+    add.u64 %a, %src, %off;
+    setp.ge.u32 %p, %i, %hd;
+    @%p bra Ls_done;
+Ls:
+    ld.global.f32 %f, [%a];
+    fma.rn.f32 %ss, %f, %f, %ss;
+    add.u64 %a, %a, 128;
+    add.u32 %i, %i, 32;
+    setp.lt.u32 %p, %i, %hd;
+    @%p bra Ls;
+Ls_done:
+    #WARPSUM %ss, %r, %ft
+    cvt.rn.f32.u32 %fhd, %hd;
+    div.rn.f32 %ss, %ss, %fhd;
+    add.f32 %ss, %ss, %eps;
+    sqrt.rn.f32 %ss, %ss;
+    rcp.rn.f32 %sc, %ss;
+
+    // ---- rotated pairs (i, i + half), i = lane, lane + 32, ... < half
+    mov.u32 %i, %lane;
+    setp.ge.u32 %p, %i, %half;
+    @%p bra Lp_done;
+Lp:
+    mul.wide.u32 %off, %i, 4;
+    add.u64 %a, %src, %off;
+    add.u64 %a1, %a, %hoff;
+    ld.global.f32 %f0, [%a];
+    ld.global.f32 %f1, [%a1];
+    mul.rn.f32 %f0, %f0, %sc;
+    mul.rn.f32 %f1, %f1, %sc;
+    @!%hasw bra Lp_rot;
+    add.u64 %wa, %w, %off;
+    ld.global.f32 %fw, [%wa];
+    mul.rn.f32 %f0, %f0, %fw;
+    add.u64 %wa, %wa, %hoff;
+    ld.global.f32 %fw, [%wa];
+    mul.rn.f32 %f1, %f1, %fw;
+Lp_rot:
+    mul.wide.u32 %off, %i, 8;
+    add.u64 %ca, %cs, %off;
+    ld.global.v2.f32 {%fc, %fsn}, [%ca];
+    mul.f32 %o0, %f0, %fc;
+    mul.f32 %o1, %f0, %fsn;
+    mul.f32 %f0, %f1, %fsn;
+    mul.f32 %f1, %f1, %fc;
+    sub.f32 %o0, %o0, %f0;
+    add.f32 %o1, %o1, %f1;
+    @!%isq bra Lp_half;
+    st.global.f32 [%a], %o0;
+    st.global.f32 [%a1], %o1;
+    bra Lp_next;
+Lp_half:
+    mul.wide.u32 %off, %i, 2;
+    add.u64 %da, %dst, %off;
+    cvt.rn.f16.f32 %h16, %o0;
+    st.global.b16 [%da], %h16;
+    mul.wide.u32 %off, %half, 2;
+    add.u64 %da, %da, %off;
+    cvt.rn.f16.f32 %h16, %o1;
+    st.global.b16 [%da], %h16;
+Lp_next:
+    add.u32 %i, %i, 32;
+    setp.lt.u32 %p, %i, %half;
+    @%p bra Lp;
+Lp_done:
+
+    // ---- the rest of the head: normed, not rotated
+    add.u32 %i, %nrot, %lane;
+    setp.ge.u32 %p, %i, %hd;
+    @%p bra Lt_done;
+Lt:
+    mul.wide.u32 %off, %i, 4;
+    add.u64 %a, %src, %off;
+    ld.global.f32 %f0, [%a];
+    mul.rn.f32 %f0, %f0, %sc;
+    @!%hasw bra Lt_st;
+    add.u64 %wa, %w, %off;
+    ld.global.f32 %fw, [%wa];
+    mul.rn.f32 %f0, %f0, %fw;
+Lt_st:
+    @!%isq bra Lt_half;
+    st.global.f32 [%a], %f0;
+    bra Lt_next;
+Lt_half:
+    mul.wide.u32 %off, %i, 2;
+    add.u64 %da, %dst, %off;
+    cvt.rn.f16.f32 %h16, %f0;
+    st.global.b16 [%da], %h16;
+Lt_next:
+    add.u32 %i, %i, 32;
+    setp.lt.u32 %p, %i, %hd;
+    @%p bra Lt;
+Lt_done:
+    ret;
+}
+
+// ---------------------------------------------------------------------
+// g4_geglu_rows(gu, y, n_tok, dim): GEGLU of a row-stacked gate ++ up
+// projection, one thread per output element:
+//   y[t, i] = gelu(gu[t, i]) * gu[t, dim + i]      gu: [n_tok, 2 dim]
+// gelu as in gelu_mul (glue_g.ptx).
+// ---------------------------------------------------------------------
+.visible .entry g4_geglu_rows(
+    .param .u64 p_gu, .param .u64 p_y, .param .u32 p_ntok, .param .u32 p_dim)
+{
+    .reg .pred %p;
+    .reg .b32 %i, %n, %t, %dim, %tok, %e;
+    .reg .b64 %g, %x, %y, %off;
+    .reg .f32 %fg, %fx, %fz, %fe;
+    ld.param.u64 %g, [p_gu];
+    ld.param.u64 %y, [p_y];
+    ld.param.u32 %n, [p_ntok];
+    ld.param.u32 %dim, [p_dim];
+    #GIDX %i, %t
+    mul.lo.u32 %n, %n, %dim;
+    setp.ge.u32 %p, %i, %n;
+    @%p bra L_done;
+    div.u32 %tok, %i, %dim;
+    rem.u32 %e, %i, %dim;
+    mul.wide.u32 %off, %i, 4;
+    add.u64 %y, %y, %off;
+    mul.lo.u32 %t, %tok, %dim;
+    shl.b32 %t, %t, 1;
+    add.u32 %t, %t, %e;              // tok * 2 dim + e (fits: n_tok * 2 dim < 2^32)
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %g, %g, %off;
+    mul.wide.u32 %off, %dim, 4;
+    add.u64 %x, %g, %off;
+    ld.global.f32 %fg, [%g];
+    ld.global.f32 %fx, [%x];
+    mul.f32 %fz, %fg, %fg;
+    fma.rn.f32 %fz, %fz, $(f32 0.044715), $(f32 1.0);
+    mul.f32 %fz, %fz, %fg;
+    mul.f32 %fz, %fz, $(f32 1.5957691216057308);
+    #EXPNEG %fe, %fz
+    add.f32 %fe, %fe, $(f32 1.0);
+    div.rn.f32 %fg, %fg, %fe;
+    mul.f32 %fg, %fg, %fx;
+    st.global.f32 [%y], %fg;
+L_done:
+    ret;
+}
+
+// ---------------------------------------------------------------------
+// g4_round_q8(x, block): in place, one warp per block of `block` values
+// (a multiple of 32; grid = n / block):
+//   amax = max |x| over the block;  if amax > 0:
+//   x = rint(x * (127 / amax)) * (amax / 127)       (ties to even)
+// The 8-bit activation rounding the reference backends apply in front of
+// every mat-mul (see Backend::round_q8).
+// ---------------------------------------------------------------------
+.visible .entry g4_round_q8(
+    .param .u64 p_x, .param .u32 p_block)
+{
+    .reg .pred %p;
+    .reg .b32 %lane, %g, %blk, %i, %r, %t;
+    .reg .b64 %x, %off, %a;
+    .reg .f32 %m, %f, %ft, %id, %d;
+    ld.param.u64 %x, [p_x];
+    ld.param.u32 %blk, [p_block];
+    mov.u32 %lane, %tid.x;
+    mov.u32 %g, %ctaid.x;
+    mul.lo.u32 %t, %g, %blk;
+    add.u32 %t, %t, %lane;
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %x, %x, %off;            // my first element
+    mov.f32 %m, 0f00000000;
+    mov.u32 %i, %lane;
+    mov.u64 %a, %x;
+Lm:
+    ld.global.f32 %f, [%a];
+    abs.f32 %f, %f;
+    max.f32 %m, %m, %f;
+    add.u64 %a, %a, 128;
+    add.u32 %i, %i, 32;
+    setp.lt.u32 %p, %i, %blk;
+    @%p bra Lm;
+    #WARPMAX %m, %r, %ft
+    setp.gt.f32 %p, %m, 0f00000000;
+    @!%p bra L_done;
+    div.rn.f32 %id, $(f32 127.0), %m;
+    div.rn.f32 %d, %m, $(f32 127.0);
+    mov.u32 %i, %lane;
+    mov.u64 %a, %x;
+Lr:
+    ld.global.f32 %f, [%a];
+    mul.rn.f32 %f, %f, %id;
+    cvt.rni.f32.f32 %f, %f;
+    mul.rn.f32 %f, %f, %d;
+    st.global.f32 [%a], %f;
+    add.u64 %a, %a, 128;
+    add.u32 %i, %i, 32;
+    setp.lt.u32 %p, %i, %blk;
+    @%p bra Lr;
+L_done:
+    ret;
+}
+
+// ---------------------------------------------------------------------
+// g4_xh_prepare_q8(x, xh, n): g4_round_q8 with block 32 followed by
+// xh_prepare (ptq_mma.ptx), without touching x: one warp per block of 32
+// values (n a multiple of 32, any block size that is a multiple of 32):
+//   r  = rint(x * (127 / amax)) * (amax / 127)   (x itself when amax is not > 0)
+//   xh = (f16) clamp(r, -65504, 65504)
+// The activation staging of the K-quant tensor-core path (kq*_mma) with
+// the reference's 8-bit rounding folded in.
+// ---------------------------------------------------------------------
+.visible .entry g4_xh_prepare_q8(
+    .param .u64 p_x, .param .u64 p_y, .param .u32 p_n)
+{
+    .reg .pred %p;
+    .reg .b32 %i, %n, %t, %r;
+    .reg .b64 %x, %y, %off;
+    .reg .f32 %fx, %m, %id, %d, %f, %ft;
+    .reg .b16 %h;
+    ld.param.u64 %x, [p_x];
+    ld.param.u64 %y, [p_y];
+    ld.param.u32 %n, [p_n];
+    #GIDX %i, %t
+    setp.ge.u32 %p, %i, %n;
+    @%p bra L_done;                  // whole warps: n and the CTA are multiples of 32
+    mul.wide.u32 %off, %i, 4;
+    add.u64 %x, %x, %off;
+    mul.wide.u32 %off, %i, 2;
+    add.u64 %y, %y, %off;
+    ld.global.f32 %fx, [%x];
+    abs.f32 %m, %fx;
+    #WARPMAX %m, %r, %ft
+    setp.gt.f32 %p, %m, 0f00000000;
+    div.rn.f32 %id, $(f32 127.0), %m;
+    div.rn.f32 %d, %m, $(f32 127.0);
+    mul.rn.f32 %f, %fx, %id;
+    cvt.rni.f32.f32 %f, %f;
+    mul.rn.f32 %f, %f, %d;
+    selp.f32 %fx, %f, %fx, %p;
+    min.f32 %fx, %fx, $(f32 65504.0);
+    max.f32 %fx, %fx, $(f32 -65504.0);
+    cvt.rn.f16.f32 %h, %fx;
+    st.global.b16 [%y], %h;
+L_done:
+    ret;
+}

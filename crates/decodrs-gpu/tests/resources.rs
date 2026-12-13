@@ -577,6 +577,30 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("bench_mma_f16", 64, 0),
     ("bench_mma_s8", 64, 0),
     ("bench_mma_s4", 64, 0),
+    // --- Gemma 4 26B A4B QAT custom Q4_0 & MoE kernels ---
+    // Native 32x64 Q4_0 GEMV kernels: <= 42 regs (100% occupancy on sm_86, 0 spills)
+    ("q40_act_q8", 24, 0),
+    ("q40_mv_r1", 42, 1792),
+    ("q40_mv_sk", 42, 1792),
+    ("q40_mv_geglu_r1", 42, 2816),
+    ("q40_mv_batch", 64, 12288),
+    ("q40_mv_exp_batch", 64, 4160),
+    ("q40_mv_geglu_exp_batch", 64, 8256),
+    ("q40_embed_rows", 24, 0),
+    // Gemma 4 MoE fused glue (12 KiB shared holds 2816-dim scratch vector)
+    ("gemma4_post_attn_dual_norm", 32, 12288),
+    ("gemma4_router", 32, 12288),
+    ("gemma4_moe_combine", 42, 12288),
+    ("gemma4_softcap", 24, 0),
+    // Gemma 4 512-dim attention and fused glue (ported from port/gemma4)
+    ("attention_g512", 128, 0),
+    ("attention_h512", 42, 2112),
+    ("attn_mma512", 255, 0),
+    ("g4_tail", 42, 256),
+    ("g4_attn_prep", 32, 0),
+    ("g4_geglu_rows", 24, 0),
+    ("g4_round_q8", 24, 0),
+    ("g4_xh_prepare_q8", 24, 0),
 ];
 
 fn embedded() -> Option<Vec<(String, Vec<KernelRes>)>> {

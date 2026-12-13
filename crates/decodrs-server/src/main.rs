@@ -303,6 +303,29 @@ fn load_engine(args: &Args) -> Result<Arc<dyn Engine>, String> {
             || args.cache_type_v.as_deref().is_some_and(|v| v.eq_ignore_ascii_case("q4_0"));
         return if args.backend == "cpu" { sched_q4::cpu_replica(&a, mtp_n_max, kv_q4) } else { sched_q4::load(&a, &args.placement, mtp_n_max, kv_q4) };
     }
+    let is_gemma4 = decodrs_gguf::GgufFile::open(std::path::Path::new(path))
+        .is_ok_and(|g| g.meta_str("general.architecture") == Some(decodrs_model::gemma4::ARCH));
+    if is_gemma4 {
+        let g = decodrs_gguf::GgufFile::open(std::path::Path::new(path)).map_err(|e| format!("open gguf: {e}"))?;
+        let hp = decodrs_model::gemma4::Gemma4Hparams::from_gguf(&g).map_err(|e| e.to_string())?;
+        let forward: Box<dyn Forward> = if args.backend == "cpu" {
+            let placement = decodrs_model::gemma4::Gemma4Placement::Resident;
+            Box::new(decodrs_model::gemma4::Gemma4Gpu::load(decodrs_gpu::cpu::CpuBackend::new(), path, args.ctx, placement)?)
+        } else {
+            let be = decodrs_gpu::nv::NvBackend::new().map_err(|e| format!("gpu init: {e}"))?;
+            let free_mb = be.info().total_mem.saturating_sub(700 * 1024 * 1024) / (1024 * 1024);
+            let placement = decodrs_model::gemma4::Gemma4Placement::from_env(&hp, free_mb);
+            Box::new(decodrs_model::gemma4::Gemma4Gpu::load(be, path, args.ctx, placement)?)
+        };
+        let cache = CacheConfig {
+            max_snapshots: args.snapshots,
+            snapshot_interval: args.snapshot_interval.unwrap_or(4096),
+            prefill_chunk: args.prefill_chunk.unwrap_or(64),
+            verbose: true,
+            ..CacheConfig::default()
+        };
+        return Ok(Arc::new(ModelEngine::from_gguf(path, forward, cache)?));
+    }
     // Inkling-2 and Qwen3 have no single-request engine: every -np goes through the scheduler
     let inkling = sched_ink::is_inkling(path);
     let qwen3 = sched_q3::is_qwen3(path);

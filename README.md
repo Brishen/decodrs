@@ -94,6 +94,8 @@ once, and `--backend gpu2` uses two cards. Add `--port 8080` (the default) or an
 | Ternary Bonsai 2 27B, MTP drafting | 1x 3080 / 3090 | `decodrs-server -m Ternary-Bonsai-2-27B-PTQ1_0-mtp.gguf -c 28672 --snapshots 4` |
 | Ternary Bonsai 2 27B, a replica per card | 2x 3090 | `decodrs-server -m Ternary-Bonsai-2-27B-PTQ1_0-mtp.gguf --backend gpu2 -np 8 -c 32768` |
 | Qwen3-0.6B, many short requests | 1x 3090 | `decodrs-server -m qwen3-0.6b-q8_0.gguf -np 64 -c 4096` |
+| Gemma 4 26B-A4B QAT (UD-Q4_K_XL), paged experts | 1x 3080 (10 GB) | `DECODRS_GEMMA4_MODE=paged_opt=74 decodrs-server -m gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf -c 4096 --reasoning off` |
+| Gemma 4 26B-A4B QAT (UD-Q4_K_XL), 8 GB budget | 1x 8 GB+ | `DECODRS_GEMMA4_MODE=paged_opt=64 decodrs-server -m gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf -c 4096 --reasoning off` |
 
 The DFlash2 drafter and the NVFP4 weights are converted from their Hugging Face repositories first
 (3 s and 2 minutes). The NVFP4 build reuses shard 2 of the UD-IQ4_XS GGUF through a symlink:
@@ -194,6 +196,9 @@ server path on an RTX 3080 and was first called bonsai-rs after that model. Mode
   on one RTX 3090 (arch `qwen4exp`; one copy per card; see
   [`docs/qwen4-mtp-vs-sudoingx.md`](docs/qwen4-mtp-vs-sudoingx.md) and
   [`docs/qwen4-35b-accuracy.md`](docs/qwen4-35b-accuracy.md))
+- Gemma 4 26B-A4B QAT (arch `gemma4`, Unsloth `UD-Q4_K_XL`, 100% native 32x64 `Q4_0` PTX kernels
+  with zero-copy pinned async PCIe LRU paged experts, compacted SWA KV cache, and grouped
+  multi-token MoE prefill)
 
 Crates (`crates/*`):
 - `decodrs-api`    shared `Engine` and `Forward` traits
@@ -232,6 +237,10 @@ GGUF file. The change is decodrs against the reference at each prompt size.
 | | | decodrs + built-in MTP `n2` (`--spec-type draft-mtp`) | 257.7 *(probe.py)* / 201.2 *(49K)* / 196.7 *(122K q4_0)* | +38% / +48% / +46% vs llama.cpp MTP `n2` | 3015 / 2663 / 2684 | |
 | | | decodrs + DFlash2 (`DECODRS_Q4_DFLASH`, provisional) | 257.8 / 189.7 / 169.4 *(439.5 on probe.py)* | +134% / +74% / +58% | 2053 / 3088 / 2936 | +250% / +12% / -13% |
 | Qwen4-35B-A3B (NVFP4) | RTX 3090 | decodrs + DFlash2 (`RadixArk/Qwen4-35B-A3B-NVFP4`, provisional) | 242.3 / 163.3 / 164.7 | +120% / +50% / +54% | 2038 / 3062 / 2907 | +248% / +11% / -13% |
+| Gemma 4 26B-A4B QAT (UD-Q4_K_XL, 13.26 GiB) | RTX 3080 (10 GB) | reference: llama.cpp `-ncmoe 13` (tightest fit at `-c 4096`) | 59.4 / 58.2 / — | | 191.6 / 719.4 / — | |
+| *(measured 2026-12-13, `-c 4096 --reasoning off`)* | | reference: llama.cpp `-ncmoe 13` + MTP (`q8_0` KV) | 70.1 / 64.7 / — | +18% / +11% / — | 197.8 / 763.0 / — | +3% / +6% / — |
+| | | decodrs `paged_opt=74` (8.53 GiB VRAM, no drafting) | 81.2 / 75.4 / — | **+37% / +30%** / — | 444.8 / 523.1 / — | +132% / -27% / — |
+| | | decodrs `paged_opt=64` (7.59 GiB VRAM — 8 GB budget) | 77.0 / 70.3 / — | **+30% / +21%** / — | 343.7 / 410.7 / — | +79% / -43% / — |
 
 ![Decode and prefill speed per model, decodrs against its reference server](docs/speeds.svg)
 

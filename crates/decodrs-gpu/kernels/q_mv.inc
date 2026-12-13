@@ -490,6 +490,10 @@ L_noscale:
     // silu(gate) * up, silu_mul's instructions: act[pair][j], j < rows / 2
     #MV_GLU
 #else
+#if MANY == 5
+    // gelu_tanh(gate) * up, g4_geglu_rows's instructions: act[pair][j], j < rows / 2
+    #MV_GEGLU
+#else
     mad.lo.u32 %t, %tile, 32, %lane;
     setp.ge.u32 %p, %t, %rows;
     @%p bra L_sum_next;
@@ -504,6 +508,7 @@ L_noscale:
     #MV_HCLO
 #endif
     st.global.f32 [%a], %tot;
+#endif
 #endif
 #endif
 #endif
@@ -557,6 +562,32 @@ L_exit:
 #macro MV_GLU
     .reg .f32 %ge;
     #EXPNEG %ge, %tot
+    add.f32 %ge, %ge, $(f32 1.0);
+    div.rn.f32 %tot, %tot, %ge;
+    mul.f32 %tot, %tot, %totu;
+    shr.u32 %v, %rows, 1;
+    mad.lo.u32 %t, %tile, 32, %lane;
+    setp.ge.u32 %p, %t, %v;
+    @%p bra L_sum_next;
+    shl.b32 %u, %tk, 2;
+    add.u32 %u, %u, %lst;
+    ld.shared.u32 %pair, [%u];
+    mad.lo.u32 %t, %pair, %v, %t;
+    mov.u64 %a, %ysel;
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %a, %a, %off;
+    st.global.f32 [%a], %tot;
+#endmacro
+
+// tot = gelu_tanh(tot) * totu exactly as gemma_fused.ptx's g4_geglu_rows
+// computes it, stored at act[pair][tile * 32 + lane] (row stride rows / 2)
+#macro MV_GEGLU
+    .reg .f32 %gz, %ge;
+    mul.f32 %gz, %tot, %tot;
+    fma.rn.f32 %gz, %gz, $(f32 0.044715), $(f32 1.0);
+    mul.f32 %gz, %gz, %tot;
+    mul.f32 %gz, %gz, $(f32 1.5957691216057308);
+    #EXPNEG %ge, %gz
     add.f32 %ge, %ge, $(f32 1.0);
     div.rn.f32 %tot, %tot, %ge;
     mul.f32 %tot, %tot, %totu;

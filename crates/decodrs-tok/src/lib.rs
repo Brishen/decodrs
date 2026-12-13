@@ -107,6 +107,9 @@ impl FxHasher {
 }
 type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 
+const NO_SYM: u32 = u32::MAX;
+const SPM_SPACE: &[u8] = "\u{2581}".as_bytes();
+
 pub struct Tokenizer {
     /// raw GGUF token texts
     texts: Vec<Vec<u8>>,
@@ -124,6 +127,8 @@ pub struct Tokenizer {
     byte_sym: [u32; 256],
     /// fallback token per raw byte when a final symbol is not in the vocab
     byte_fallback: Vec<Vec<u32>>,
+    /// Gemma4: interned merge strings that are not vocab tokens
+    extra_syms: FxMap<Vec<u8>, u32>,
     /// special tokens for partitioning, longest text first
     special_cache: Vec<u32>,
     eog: Vec<u32>,
@@ -136,7 +141,7 @@ pub struct Tokenizer {
     word_cache: Mutex<FxMap<Vec<u8>, Vec<u32>>>,
 }
 
-/// Pre-tokenizer family, selected from `tokenizer.ggml.pre`.
+/// Pre-tokenizer family, selected from `tokenizer.ggml.pre` (or `model == "gemma4"`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PreType {
     /// Qwen3.5 (`qwen35`): hand-written matcher, merges always applied.
@@ -150,6 +155,8 @@ pub enum PreType {
     /// `ignore_merges` (upstream llama.cpp 1579b02: `LLAMA_VOCAB_PRE_TYPE_QWEN35`,
     /// `ignore_merges = true`, `clean_spaces = false`).
     Qwen4,
+    /// Gemma 4 (`model == "gemma4"`): SPM-style BPE on raw UTF-8.
+    Gemma4,
 }
 
 impl PreType {
@@ -182,13 +189,16 @@ struct Sym {
 
 impl Tokenizer {
     pub fn new(v: VocabData) -> Result<Self, String> {
-        if v.model != "gpt2" {
-            return Err(format!(
-                "unsupported tokenizer model '{}' (expected gpt2)",
-                v.model
-            ));
-        }
-        let pre = PreType::from_gguf(&v.pre)?;
+        let pre = match (v.model.as_str(), v.pre.as_str()) {
+            ("gemma4", "" | "gemma4") => PreType::Gemma4,
+            ("gemma4", other) => {
+                return Err(format!("unsupported pre-tokenizer '{other}' for tokenizer model gemma4"));
+            }
+            ("gpt2", pre_s) => PreType::from_gguf(pre_s)?,
+            (other, _) => {
+                return Err(format!("unsupported tokenizer model '{other}' (expected gpt2 or gemma4)"));
+            }
+        };
         let n = v.tokens.len();
         if n == 0 || n >= i32::MAX as usize {
             return Err("empty or oversized vocab".into());
@@ -229,8 +239,8 @@ impl Tokenizer {
         let tid = |s: &str| token_to_id.get(s.as_bytes()).copied();
         let valid = |id: Option<u32>| id.filter(|&x| (x as usize) < n);
 
-        // --- special ids: gpt2 defaults bos = eos = 11, then GGUF overrides ---
-        let default11 = if 11 < n { Some(11) } else { None };
+        // --- special ids: gpt2 defaults bos = eos = 11 (gemma4: none), then GGUF overrides ---
+        let default11 = if 11 < n && pre != PreType::Gemma4 { Some(11) } else { None };
         let bos_id = valid(v.bos_id).or(if pre == PreType::Inkling2 { None } else { default11 });
         let eos_id = valid(v.eos_id).or(default11);
         let mut eot_id = valid(v.eot_id);
@@ -449,19 +459,27 @@ impl Tokenizer {
             merges.entry((l, r)).or_insert((rank as u32, res));
         }
         let b2c = unicode::byte_to_cpt_table();
-        let mut byte_sym = [0u32; 256];
+        let mut byte_sym = [NO_SYM; 256];
         let mut byte_fallback = Vec::with_capacity(256);
-        for b in 0..256 {
-            let mut enc = Vec::new();
-            unicode::cpt_to_utf8(b2c[b], &mut enc);
-            byte_sym[b] = intern(&enc, &mut extra);
-            byte_fallback.push(
-                enc.iter()
-                    .filter_map(|&c| token_to_id.get(&[c][..]).copied())
-                    .collect(),
-            );
-        }
-        drop(extra);
+        let extra_syms = if pre == PreType::Gemma4 {
+            for b in 0..256usize {
+                let name = format!("<0x{b:02X}>");
+                byte_fallback.push(token_to_id.get(name.as_bytes()).copied().into_iter().collect());
+            }
+            extra
+        } else {
+            for b in 0..256 {
+                let mut enc = Vec::new();
+                unicode::cpt_to_utf8(b2c[b], &mut enc);
+                byte_sym[b] = intern(&enc, &mut extra);
+                byte_fallback.push(
+                    enc.iter()
+                        .filter_map(|&c| token_to_id.get(&[c][..]).copied())
+                        .collect(),
+                );
+            }
+            FxMap::default()
+        };
 
         // --- pieces (token_to_piece, special = true) ---
         let mut c2b: FxMap<u32, u8> = FxMap::default();
@@ -476,6 +494,17 @@ impl Tokenizer {
             let t = &texts[i];
             if a & (ATTR_UNKNOWN | ATTR_CONTROL | ATTR_USER_DEFINED) != 0 {
                 piece_buf.extend_from_slice(t);
+            } else if a & ATTR_NORMAL != 0 && pre == PreType::Gemma4 {
+                let mut idx = 0;
+                while idx < t.len() {
+                    if t[idx..].starts_with(SPM_SPACE) {
+                        piece_buf.push(b' ');
+                        idx += SPM_SPACE.len();
+                    } else {
+                        piece_buf.push(t[idx]);
+                        idx += 1;
+                    }
+                }
             } else if a & ATTR_NORMAL != 0 {
                 // llama_decode_text
                 for c in unicode::cpts_from_utf8(t) {
@@ -514,12 +543,13 @@ impl Tokenizer {
             merges,
             byte_sym,
             byte_fallback,
+            extra_syms,
             special_cache,
             eog,
             bos_id,
             eos_id,
             eot_id,
-            add_bos: v.add_bos && bos_id.is_some(),
+            add_bos: (v.add_bos || pre == PreType::Gemma4) && bos_id.is_some(),
             pre,
             byte_cpt: b2c,
             word_cache: Mutex::new(FxMap::default()),
@@ -596,6 +626,9 @@ impl Tokenizer {
         cache: &mut FxMap<Vec<u8>, Vec<u32>>,
         out: &mut Vec<u32>,
     ) {
+        if self.pre == PreType::Gemma4 {
+            return self.encode_fragment_gemma4(frag, cache, out);
+        }
         // fragment boundaries are always char boundaries when special token
         // texts are valid UTF-8; decode like llama.cpp regardless.
         let (cpts, byte_offs): (Vec<u32>, Option<Vec<usize>>) = match std::str::from_utf8(frag) {
@@ -618,6 +651,7 @@ impl Tokenizer {
             PreType::Qwen35 | PreType::Qwen4 => pretok::split_qwen35(&cpts, lens),
             PreType::Qwen2 => pretok::split_qwen2(&cpts, lens),
             PreType::Inkling2 => pretok_gpt4o::split_gpt4o(&cpts, lens),
+            PreType::Gemma4 => unreachable!(),
         }
         let mut start = 0usize;
         let mut buf = Vec::new();
@@ -643,10 +677,120 @@ impl Tokenizer {
         }
     }
 
-    /// llm_tokenizer_bpe_session::tokenize for one word (raw bytes).
-    fn bpe_word(&self, word: &[u8], out: &mut Vec<u32>) {
+    fn encode_fragment_gemma4(
+        &self,
+        frag: &[u8],
+        cache: &mut FxMap<Vec<u8>, Vec<u32>>,
+        out: &mut Vec<u32>,
+    ) {
+        let mut esc = Vec::with_capacity(frag.len() + frag.len() / 4);
+        for &b in frag {
+            if b == b' ' {
+                esc.extend_from_slice(SPM_SPACE);
+            } else {
+                esc.push(b);
+            }
+        }
+        let mut i = 0;
+        while i < esc.len() {
+            let nl = esc[i] == b'\n';
+            let mut j = i + 1;
+            while j < esc.len() && (esc[j] == b'\n') == nl {
+                j += 1;
+            }
+            let word = &esc[i..j];
+            i = j;
+            if let Some(ids) = cache.get(word) {
+                out.extend_from_slice(ids);
+                continue;
+            }
+            let before = out.len();
+            match self.token_to_id.get(word) {
+                Some(&id) if nl => out.push(id),
+                _ => self.bpe_word_chars(word, out),
+            }
+            cache.insert(word.to_vec(), out[before..].to_vec());
+        }
+    }
+
+    fn merge_syms(&self, syms: &mut [Sym]) {
         use std::cmp::Reverse;
         use std::collections::BinaryHeap;
+        let mut heap: BinaryHeap<Reverse<(u32, i32, i32, u32)>> =
+            BinaryHeap::with_capacity(syms.len());
+        let push = |heap: &mut BinaryHeap<_>, syms: &[Sym], l: i32, r: i32| {
+            if l < 0 || r < 0 {
+                return;
+            }
+            let (ls, rs) = (&syms[l as usize], &syms[r as usize]);
+            if let Some(&(rank, _)) = self.merges.get(&(ls.sym, rs.sym)) {
+                heap.push(Reverse((rank, l, r, ls.n + rs.n)));
+            }
+        };
+        for i in 1..syms.len() as i32 {
+            push(&mut heap, syms, i - 1, i);
+        }
+        while let Some(Reverse((_rank, l, r, size))) = heap.pop() {
+            let (lu, ru) = (l as usize, r as usize);
+            if syms[lu].n == 0 || syms[ru].n == 0 || syms[lu].n + syms[ru].n != size {
+                continue;
+            }
+            let merged = self.merges[&(syms[lu].sym, syms[ru].sym)].1;
+            syms[lu].n += syms[ru].n;
+            syms[lu].sym = merged;
+            syms[ru].n = 0;
+            syms[lu].next = syms[ru].next;
+            if syms[ru].next >= 0 {
+                let nx = syms[ru].next as usize;
+                syms[nx].prev = l;
+            }
+            let (p, nx) = (syms[lu].prev, syms[lu].next);
+            push(&mut heap, syms, p, l);
+            push(&mut heap, syms, l, nx);
+        }
+    }
+
+    fn emit_syms(&self, word: &[u8], syms: &[Sym], out: &mut Vec<u32>) {
+        let n_vocab = self.texts.len() as u32;
+        for s in syms.iter().filter(|s| s.n > 0) {
+            if s.sym < n_vocab {
+                out.push(s.sym);
+            } else {
+                for i in s.start..s.start + s.n {
+                    out.extend_from_slice(&self.byte_fallback[word[i as usize] as usize]);
+                }
+            }
+        }
+    }
+
+    fn bpe_word_chars(&self, word: &[u8], out: &mut Vec<u32>) {
+        let mut syms: Vec<Sym> = Vec::with_capacity(word.len());
+        let mut off = 0usize;
+        while off < word.len() {
+            let len = utf8_len(word[off]).min(word.len() - off);
+            let text = &word[off..off + len];
+            let sym = self
+                .token_to_id
+                .get(text)
+                .or_else(|| self.extra_syms.get(text))
+                .copied()
+                .unwrap_or(NO_SYM);
+            let idx = syms.len() as i32;
+            syms.push(Sym {
+                start: off as u32,
+                n: len as u32,
+                prev: idx - 1,
+                next: if off + len == word.len() { -1 } else { idx + 1 },
+                sym,
+            });
+            off += len;
+        }
+        self.merge_syms(&mut syms);
+        self.emit_syms(word, &syms, out);
+    }
+
+    /// llm_tokenizer_bpe_session::tokenize for one word (raw bytes).
+    fn bpe_word(&self, word: &[u8], out: &mut Vec<u32>) {
         if self.pre.ignore_merges() && self.whole_word_token(word, out) {
             return; // ignore_merges: the word is already a vocab entry
         }
@@ -660,48 +804,8 @@ impl Tokenizer {
                 sym: self.byte_sym[word[i] as usize],
             })
             .collect();
-        // (rank, left, right, size)
-        let mut heap: BinaryHeap<Reverse<(u32, i32, i32, u32)>> = BinaryHeap::with_capacity(n);
-        let push = |heap: &mut BinaryHeap<_>, syms: &[Sym], l: i32, r: i32| {
-            if l < 0 || r < 0 {
-                return;
-            }
-            let (ls, rs) = (&syms[l as usize], &syms[r as usize]);
-            if let Some(&(rank, _)) = self.merges.get(&(ls.sym, rs.sym)) {
-                heap.push(Reverse((rank, l, r, ls.n + rs.n)));
-            }
-        };
-        for i in 1..n as i32 {
-            push(&mut heap, &syms, i - 1, i);
-        }
-        while let Some(Reverse((_rank, l, r, size))) = heap.pop() {
-            let (lu, ru) = (l as usize, r as usize);
-            if syms[lu].n == 0 || syms[ru].n == 0 || syms[lu].n + syms[ru].n != size {
-                continue; // outdated
-            }
-            let merged = self.merges[&(syms[lu].sym, syms[ru].sym)].1;
-            syms[lu].n += syms[ru].n;
-            syms[lu].sym = merged;
-            syms[ru].n = 0;
-            syms[lu].next = syms[ru].next;
-            if syms[ru].next >= 0 {
-                let nx = syms[ru].next as usize;
-                syms[nx].prev = l;
-            }
-            let (p, nx) = (syms[lu].prev, syms[lu].next);
-            push(&mut heap, &syms, p, l);
-            push(&mut heap, &syms, l, nx);
-        }
-        let n_vocab = self.texts.len() as u32;
-        for s in syms.iter().filter(|s| s.n > 0) {
-            if s.sym < n_vocab {
-                out.push(s.sym);
-            } else {
-                for i in s.start..s.start + s.n {
-                    out.extend_from_slice(&self.byte_fallback[word[i as usize] as usize]);
-                }
-            }
-        }
+        self.merge_syms(&mut syms);
+        self.emit_syms(word, &syms, out);
     }
 
     /// `ignore_merges`: emit `word` as one token when its byte-encoded text is
@@ -781,10 +885,31 @@ impl Tokenizer {
         self.add_bos
     }
 
+    pub fn pre_type(&self) -> PreType {
+        self.pre
+    }
+
+    pub fn token_bytes_opt(&self, id: u32, special: bool) -> &[u8] {
+        if !special
+            && self
+                .attrs
+                .get(id as usize)
+                .is_some_and(|a| a & (ATTR_CONTROL | ATTR_UNKNOWN) != 0)
+        {
+            return &[];
+        }
+        self.token_bytes(id)
+    }
+
     #[doc(hidden)]
     pub fn n_symbols(&self) -> u32 {
         self.n_syms
     }
+}
+
+fn utf8_len(b: u8) -> usize {
+    const LOOKUP: [usize; 16] = [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 3, 4];
+    LOOKUP[(b >> 4) as usize]
 }
 
 #[derive(Clone, Copy)]

@@ -1,0 +1,678 @@
+// Fused Gemma 4 26B A4B MoE glue kernels:
+//   - gemma4_post_attn_dual_norm: post_attn_norm + residual + ffn_norm + pre_ffn_norm_2
+//   - gemma4_router:              rms_norm_no_w * inv_sqrt * scale + F32 router + softmax + top-k + renorm
+//   - gemma4_moe_combine:         GPU expert sum (+ optional CPU miss sum) + post_ffw_norm_1/2 +
+//                                 post_ffw_norm + residual + layer_output_scale + optional next attn_norm
+//   - gemma4_softcap:             cap * tanh(x / cap)
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+
+.shared .align 16 .b8 g4m_sm[12288];
+
+// ---------------------------------------------------------------------
+// gemma4_post_attn_dual_norm(o, x, post_w, ffn1_w, ffn2_w, x_sh, x_moe, dim, eps):
+// One CTA (256 threads) per token row:
+//   x     = x + rms_norm(o, post_w)
+//   x_sh  = rms_norm(x, ffn1_w)
+//   x_moe = rms_norm(x, ffn2_w)
+// Single round-trip for post-attention residual + both FFN branch norms!
+// ---------------------------------------------------------------------
+.visible .entry gemma4_post_attn_dual_norm(
+    .param .u64 p_o, .param .u64 p_x,
+    .param .u64 p_pw, .param .u64 p_w1, .param .u64 p_w2,
+    .param .u64 p_xsh, .param .u64 p_xmoe,
+    .param .u32 p_dim, .param .f32 p_eps)
+{
+    .reg .pred %p;
+    .reg .b32 %me, %T, %g, %dim, %i, %r, %t, %nw;
+    .reg .b64 %po, %px, %pw, %w1, %w2, %psh, %pmoe, %off, %row, %a, %b, %c, %step;
+    .reg .f32 %ss, %f, %ft, %eps, %sc, %fw, %fx, %fdim;
+
+    ld.param.u64 %po, [p_o];
+    ld.param.u64 %px, [p_x];
+    ld.param.u64 %pw, [p_pw];
+    ld.param.u64 %w1, [p_w1];
+    ld.param.u64 %w2, [p_w2];
+    ld.param.u64 %psh, [p_xsh];
+    ld.param.u64 %pmoe, [p_xmoe];
+    ld.param.u32 %dim, [p_dim];
+    ld.param.f32 %eps, [p_eps];
+
+    mov.u32 %me, %tid.x;
+    mov.u32 %T, %ntid.x;
+    mov.u32 %g, %ctaid.x;
+    shr.u32 %nw, %T, 5;
+    cvt.rn.f32.u32 %fdim, %dim;
+    mul.lo.u32 %t, %g, %dim;
+    mul.wide.u32 %row, %t, 4;
+    add.u64 %po, %po, %row;
+    add.u64 %px, %px, %row;
+    add.u64 %psh, %psh, %row;
+    add.u64 %pmoe, %pmoe, %row;
+    mul.wide.u32 %step, %T, 4;
+    mul.wide.u32 %off, %me, 4;
+
+    // Pass 1: sum of squares of o
+    mov.f32 %ss, 0f00000000;
+    mov.u32 %i, %me;
+    add.u64 %a, %po, %off;
+L_dn1:
+    setp.ge.u32 %p, %i, %dim;
+    @%p bra L_dn1_end;
+    ld.global.f32 %f, [%a];
+    fma.rn.f32 %ss, %f, %f, %ss;
+    add.u64 %a, %a, %step;
+    add.u32 %i, %i, %T;
+    bra.uni L_dn1;
+L_dn1_end:
+    #WARPSUM %ss, %r, %ft
+    shr.u32 %t, %me, 5;
+    shl.b32 %t, %t, 2;
+    mov.u32 %r, g4m_sm;
+    add.u32 %t, %t, %r;
+    st.shared.f32 [%t], %ss;
+    bar.sync 0;
+    mov.f32 %ss, 0f00000000;
+    mov.u32 %i, 0;
+L_dn1_w:
+    ld.shared.f32 %f, [%r];
+    add.f32 %ss, %ss, %f;
+    add.u32 %r, %r, 4;
+    add.u32 %i, %i, 1;
+    setp.lt.u32 %p, %i, %nw;
+    @%p bra L_dn1_w;
+    div.rn.f32 %ss, %ss, %fdim;
+    add.f32 %ss, %ss, %eps;
+    sqrt.rn.f32 %ss, %ss;
+    rcp.rn.f32 %sc, %ss;
+
+    // Pass 2: x = x + o * sc * post_w, and accumulate sum of squares of new x
+    mov.f32 %ss, 0f00000000;
+    mov.u32 %i, %me;
+    add.u64 %a, %po, %off;
+    add.u64 %b, %px, %off;
+    add.u64 %c, %pw, %off;
+L_dn2:
+    setp.ge.u32 %p, %i, %dim;
+    @%p bra L_dn2_end;
+    ld.global.f32 %f, [%a];
+    ld.global.nc.f32 %fw, [%c];
+    ld.global.f32 %fx, [%b];
+    mul.rn.f32 %f, %f, %sc;
+    mul.rn.f32 %f, %f, %fw;
+    add.rn.f32 %fx, %fx, %f;
+    st.global.f32 [%b], %fx;
+    fma.rn.f32 %ss, %fx, %fx, %ss;
+    add.u64 %a, %a, %step;
+    add.u64 %b, %b, %step;
+    add.u64 %c, %c, %step;
+    add.u32 %i, %i, %T;
+    bra.uni L_dn2;
+L_dn2_end:
+    #WARPSUM %ss, %r, %ft
+    shr.u32 %t, %me, 5;
+    shl.b32 %t, %t, 2;
+    mov.u32 %r, g4m_sm;
+    add.u32 %r, %r, 128;
+    add.u32 %t, %t, %r;
+    st.shared.f32 [%t], %ss;
+    bar.sync 0;
+    mov.f32 %ss, 0f00000000;
+    mov.u32 %i, 0;
+L_dn2_w:
+    ld.shared.f32 %f, [%r];
+    add.f32 %ss, %ss, %f;
+    add.u32 %r, %r, 4;
+    add.u32 %i, %i, 1;
+    setp.lt.u32 %p, %i, %nw;
+    @%p bra L_dn2_w;
+    div.rn.f32 %ss, %ss, %fdim;
+    add.f32 %ss, %ss, %eps;
+    sqrt.rn.f32 %ss, %ss;
+    rcp.rn.f32 %sc, %ss;
+
+    // Pass 3: write x_sh = x * sc * w1 and x_moe = x * sc * w2
+    mov.u32 %i, %me;
+    add.u64 %a, %px, %off;
+    add.u64 %b, %w1, %off;
+    add.u64 %c, %w2, %off;
+    add.u64 %po, %psh, %off;
+    add.u64 %pw, %pmoe, %off;
+L_dn3:
+    setp.ge.u32 %p, %i, %dim;
+    @%p bra L_dn_done;
+    ld.global.f32 %fx, [%a];
+    mul.rn.f32 %fx, %fx, %sc;
+    ld.global.nc.f32 %fw, [%b];
+    mul.rn.f32 %f, %fx, %fw;
+    st.global.f32 [%po], %f;
+    ld.global.nc.f32 %fw, [%c];
+    mul.rn.f32 %f, %fx, %fw;
+    st.global.f32 [%pw], %f;
+    add.u64 %a, %a, %step;
+    add.u64 %b, %b, %step;
+    add.u64 %c, %c, %step;
+    add.u64 %po, %po, %step;
+    add.u64 %pw, %pw, %step;
+    add.u32 %i, %i, %T;
+    bra.uni L_dn3;
+L_dn_done:
+    ret;
+}
+
+// ---------------------------------------------------------------------
+// gemma4_router(x, gate_inp_s, gate_inp_w, out_ids, out_w, n_embd, n_expert, k, eps):
+// One CTA of 128 threads (4 warps) per token row:
+//   1. tmp[i] = rms_norm_no_weight(x, eps)[i] * (1/sqrt(n_embd)) * gate_inp_s[i]
+//      stored in g4m_sm[0..4*n_embd) (for n_embd=2816: 11264 B < 12288 B!).
+//   2. Thread e < n_expert computes logit[e] = dot(gate_inp_w[e, :], tmp[:]).
+//   3. Softmax over 0..n_expert, then lane 0 extracts exact top-k (ties ->
+//      lower id, matching llama.cpp) and renormalizes weights to sum to 1.
+// Supports n_embd <= 3008, n_expert <= 128, k <= 16.
+// ---------------------------------------------------------------------
+.visible .entry gemma4_router(
+    .param .u64 p_x, .param .u64 p_s, .param .u64 p_w,
+    .param .u64 p_ids, .param .u64 p_ow,
+    .param .u32 p_ne, .param .u32 p_nexp, .param .u32 p_k, .param .f32 p_eps)
+{
+    .reg .pred %p, %pq;
+    .reg .b32 %me, %g, %ne, %nexp, %k, %i, %j, %r, %t, %best_i, %sm_tmp, %sm_w, %sm_log;
+    .reg .b64 %px, %ps, %pw, %pids, %pow, %a, %b, %off;
+    .reg .f32 %ss, %f, %ft, %fs, %eps, %sc, %fne, %acc, %m, %sum, %best_v;
+    .reg .f32 %v<4>, %t<4>;
+
+    ld.param.u64 %px, [p_x];
+    ld.param.u64 %ps, [p_s];
+    ld.param.u64 %pw, [p_w];
+    ld.param.u64 %pids, [p_ids];
+    ld.param.u64 %pow, [p_ow];
+    ld.param.u32 %ne, [p_ne];
+    ld.param.u32 %nexp, [p_nexp];
+    ld.param.u32 %k, [p_k];
+    ld.param.f32 %eps, [p_eps];
+
+    mov.u32 %me, %tid.x;
+    mov.u32 %g, %ctaid.x;
+    cvt.rn.f32.u32 %fne, %ne;
+
+    // token input pointer
+    mul.lo.u32 %t, %g, %ne;
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %px, %px, %off;
+
+    mov.u32 %sm_tmp, g4m_sm;
+    add.u32 %sm_w, %sm_tmp, 11520;      // 16 floats scratch
+    add.u32 %sm_log, %sm_tmp, 11648;    // 128 floats logits/probs (512 B)
+
+    // 1. RMS of x (block = 128)
+    mov.f32 %ss, 0f00000000;
+    mov.u32 %i, %me;
+L_rt_ss:
+    setp.ge.u32 %p, %i, %ne;
+    @%p bra L_rt_ss_end;
+    mul.wide.u32 %off, %i, 4;
+    add.u64 %a, %px, %off;
+    ld.global.f32 %f, [%a];
+    fma.rn.f32 %ss, %f, %f, %ss;
+    add.u32 %i, %i, 128;
+    bra.uni L_rt_ss;
+L_rt_ss_end:
+    #WARPSUM %ss, %r, %ft
+    shr.u32 %t, %me, 5;
+    shl.b32 %t, %t, 2;
+    add.u32 %t, %t, %sm_w;
+    st.shared.f32 [%t], %ss;
+    bar.sync 0;
+    ld.shared.f32 %ss, [%sm_w];
+    ld.shared.f32 %f, [%sm_w + 4];
+    add.f32 %ss, %ss, %f;
+    ld.shared.f32 %f, [%sm_w + 8];
+    add.f32 %ss, %ss, %f;
+    ld.shared.f32 %f, [%sm_w + 12];
+    add.f32 %ss, %ss, %f;
+    div.rn.f32 %ss, %ss, %fne;
+    add.f32 %ss, %ss, %eps;
+    sqrt.rn.f32 %ss, %ss;
+    rcp.rn.f32 %sc, %ss;
+    // multiply by 1 / sqrt(n_embd)
+    sqrt.rn.f32 %ft, %fne;
+    rcp.rn.f32 %ft, %ft;
+    mul.rn.f32 %sc, %sc, %ft;
+
+    // 2. Write tmp[i] = x[i] * sc * gate_inp_s[i] into shared memory
+    mov.u32 %i, %me;
+L_rt_tmp:
+    setp.ge.u32 %p, %i, %ne;
+    @%p bra L_rt_tmp_end;
+    mul.wide.u32 %off, %i, 4;
+    add.u64 %a, %px, %off;
+    add.u64 %b, %ps, %off;
+    ld.global.f32 %f, [%a];
+    ld.global.nc.f32 %fs, [%b];
+    mul.rn.f32 %f, %f, %sc;
+    mul.rn.f32 %f, %f, %fs;
+    shl.b32 %t, %i, 2;
+    add.u32 %t, %t, %sm_tmp;
+    st.shared.f32 [%t], %f;
+    add.u32 %i, %i, 128;
+    bra.uni L_rt_tmp;
+L_rt_tmp_end:
+    bar.sync 0;
+
+    // 3. Thread e computes logit[e] = dot(W[e, :], tmp[:]) using v4 loads
+    mov.f32 %acc, 0fFF800000;   // -inf for threads >= n_expert
+    setp.ge.u32 %p, %me, %nexp;
+    @%p bra L_rt_store_log;
+    mov.f32 %acc, 0f00000000;
+    mul.lo.u32 %t, %me, %ne;
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %a, %pw, %off;
+    mov.u32 %i, 0;
+    mov.u32 %t, %sm_tmp;
+L_rt_dot4:
+    add.u32 %r, %i, 4;
+    setp.gt.u32 %p, %r, %ne;
+    @%p bra L_rt_dot1;
+    ld.global.nc.v4.f32 {%v0, %v1, %v2, %v3}, [%a];
+    ld.shared.v4.f32 {%t0, %t1, %t2, %t3}, [%t];
+    fma.rn.f32 %acc, %v0, %t0, %acc;
+    fma.rn.f32 %acc, %v1, %t1, %acc;
+    fma.rn.f32 %acc, %v2, %t2, %acc;
+    fma.rn.f32 %acc, %v3, %t3, %acc;
+    add.u64 %a, %a, 16;
+    add.u32 %t, %t, 16;
+    add.u32 %i, %i, 4;
+    bra.uni L_rt_dot4;
+L_rt_dot1:
+    setp.ge.u32 %p, %i, %ne;
+    @%p bra L_rt_store_log;
+    ld.global.nc.f32 %v0, [%a];
+    ld.shared.f32 %t0, [%t];
+    fma.rn.f32 %acc, %v0, %t0, %acc;
+    add.u64 %a, %a, 4;
+    add.u32 %t, %t, 4;
+    add.u32 %i, %i, 1;
+    bra.uni L_rt_dot1;
+
+L_rt_store_log:
+    shl.b32 %t, %me, 2;
+    add.u32 %t, %t, %sm_log;
+    st.shared.f32 [%t], %acc;
+    bar.sync 0;
+
+    // 4. Thread 0 runs softmax + exact top-k + renorm (128 floats in smem: ~1 us)
+    setp.ne.u32 %p, %me, 0;
+    @%p bra L_rt_exit;
+    mov.f32 %m, 0fFF800000;
+    mov.u32 %i, 0;
+L_rt_max:
+    shl.b32 %t, %i, 2;
+    add.u32 %t, %t, %sm_log;
+    ld.shared.f32 %f, [%t];
+    max.f32 %m, %m, %f;
+    add.u32 %i, %i, 1;
+    setp.lt.u32 %p, %i, %nexp;
+    @%p bra L_rt_max;
+
+    mov.f32 %sum, 0f00000000;
+    mov.u32 %i, 0;
+L_rt_exp:
+    shl.b32 %t, %i, 2;
+    add.u32 %t, %t, %sm_log;
+    ld.shared.f32 %f, [%t];
+    sub.f32 %f, %m, %f;
+    #EXPNEG %fs, %f
+    st.shared.f32 [%t], %fs;
+    add.f32 %sum, %sum, %fs;
+    add.u32 %i, %i, 1;
+    setp.lt.u32 %p, %i, %nexp;
+    @%p bra L_rt_exp;
+
+    rcp.rn.f32 %sc, %sum;
+    mov.u32 %i, 0;
+L_rt_prob:
+    shl.b32 %t, %i, 2;
+    add.u32 %t, %t, %sm_log;
+    ld.shared.f32 %f, [%t];
+    mul.rn.f32 %f, %f, %sc;
+    st.shared.f32 [%t], %f;
+    add.u32 %i, %i, 1;
+    setp.lt.u32 %p, %i, %nexp;
+    @%p bra L_rt_prob;
+
+    // top-k selection (strict > breaks ties in favor of lower expert id)
+    mul.lo.u32 %t, %g, %k;
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %pids, %pids, %off;
+    add.u64 %pow, %pow, %off;
+
+    mov.f32 %sum, 0f00000000;
+    mov.u32 %j, 0;
+L_rt_topk:
+    mov.f32 %best_v, 0fBF800000;   // -1.0 < any prob >= 0
+    mov.u32 %best_i, 0;
+    mov.u32 %i, 0;
+L_rt_scan:
+    shl.b32 %t, %i, 2;
+    add.u32 %t, %t, %sm_log;
+    ld.shared.f32 %f, [%t];
+    setp.gt.f32 %pq, %f, %best_v;
+    selp.f32 %best_v, %f, %best_v, %pq;
+    selp.u32 %best_i, %i, %best_i, %pq;
+    add.u32 %i, %i, 1;
+    setp.lt.u32 %p, %i, %nexp;
+    @%p bra L_rt_scan;
+    // mark chosen expert as -2.0
+    shl.b32 %t, %best_i, 2;
+    add.u32 %t, %t, %sm_log;
+    st.shared.f32 [%t], 0fC0000000;
+    // write id and raw prob
+    mul.wide.u32 %off, %j, 4;
+    add.u64 %a, %pids, %off;
+    st.global.u32 [%a], %best_i;
+    add.u64 %b, %pow, %off;
+    st.global.f32 [%b], %best_v;
+    add.f32 %sum, %sum, %best_v;
+    add.u32 %j, %j, 1;
+    setp.lt.u32 %p, %j, %k;
+    @%p bra L_rt_topk;
+
+    // renormalize top-k weights
+    max.f32 %sum, %sum, 0f38800000; // max(sum, 2^-14) matching llama.cpp
+    rcp.rn.f32 %sc, %sum;
+    mov.u32 %j, 0;
+L_rt_renorm:
+    mul.wide.u32 %off, %j, 4;
+    add.u64 %b, %pow, %off;
+    ld.global.f32 %f, [%b];
+    mul.rn.f32 %f, %f, %sc;
+    st.global.f32 [%b], %f;
+    add.u32 %j, %j, 1;
+    setp.lt.u32 %p, %j, %k;
+    @%p bra L_rt_renorm;
+L_rt_exit:
+    ret;
+}
+
+// ---------------------------------------------------------------------
+// gemma4_moe_combine:
+// Fuses the entire post-FFN tail of a Gemma 4 26B A4B layer in ONE launch!
+//   moe_sum[i] = (p_cpu != 0 ? y_cpu[t, i] : 0) + sum_{s=0}^{k_gpu-1} w[t, s] * y_moe[(t*k_gpu+s), i]
+//   cur_mlp    = rms_norm(y_sh[t], post1_w)
+//   cur_moe    = rms_norm(moe_sum, post2_w)
+//   comb       = rms_norm(cur_mlp + cur_moe, post_w)
+//   x[t]       = (x[t] + comb) * layer_scale
+//   if h_next != 0: h_next[t] = rms_norm(x[t], next_w)
+// One CTA (256 threads) per token row; uses g4m_sm[0..4*dim) to hold moe_sum
+// so zero extra global memory traffic is needed! (dim <= 3008 -> 12 KB)
+// ---------------------------------------------------------------------
+.visible .entry gemma4_moe_combine(
+    .param .u64 p_x, .param .u64 p_ysh, .param .u64 p_ymoe, .param .u64 p_ycpu,
+    .param .u64 p_w, .param .u64 p_p1, .param .u64 p_p2, .param .u64 p_pw,
+    .param .u64 p_nw, .param .u64 p_hnext,
+    .param .u32 p_dim, .param .u32 p_kgpu, .param .f32 p_lscale, .param .f32 p_eps)
+{
+    .reg .pred %p, %hascpu, %hash;
+    .reg .b32 %me, %T, %g, %dim, %kgpu, %i, %s, %r, %t, %nw, %sm_moe, %sm_red;
+    .reg .b64 %px, %pysh, %pymoe, %pycpu, %pw, %pp1, %pp2, %ppw, %pnw, %ph, %a, %b, %off, %row;
+    .reg .f32 %ss1, %ss2, %sc1, %sc2, %f, %ft, %fw, %fm, %fs, %fx, %eps, %lscale, %fdim;
+
+    ld.param.u64 %px, [p_x];
+    ld.param.u64 %pysh, [p_ysh];
+    ld.param.u64 %pymoe, [p_ymoe];
+    ld.param.u64 %pycpu, [p_ycpu];
+    ld.param.u64 %pw, [p_w];
+    ld.param.u64 %pp1, [p_p1];
+    ld.param.u64 %pp2, [p_p2];
+    ld.param.u64 %ppw, [p_pw];
+    ld.param.u64 %pnw, [p_nw];
+    ld.param.u64 %ph, [p_hnext];
+    ld.param.u32 %dim, [p_dim];
+    ld.param.u32 %kgpu, [p_kgpu];
+    ld.param.f32 %lscale, [p_lscale];
+    ld.param.f32 %eps, [p_eps];
+
+    mov.u32 %me, %tid.x;
+    mov.u32 %T, %ntid.x;
+    mov.u32 %g, %ctaid.x;
+    shr.u32 %nw, %T, 5;
+    cvt.rn.f32.u32 %fdim, %dim;
+    setp.ne.u64 %hascpu, %pycpu, 0;
+    setp.ne.u64 %hash, %ph, 0;
+
+    mul.lo.u32 %t, %g, %dim;
+    mul.wide.u32 %row, %t, 4;
+    add.u64 %px, %px, %row;
+    add.u64 %pysh, %pysh, %row;
+    @%hascpu add.u64 %pycpu, %pycpu, %row;
+    @%hash add.u64 %ph, %ph, %row;
+
+    mul.lo.u32 %t, %g, %kgpu;
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %pw, %pw, %off;
+    mul.lo.u32 %t, %t, %dim;
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %pymoe, %pymoe, %off;
+
+    mov.u32 %sm_moe, g4m_sm;
+    add.u32 %sm_red, %sm_moe, 11520;
+
+    // Pass 1: compute moe_sum[i] into g4m_sm, and accumulate ss(y_sh) and ss(moe_sum)
+    mov.f32 %ss1, 0f00000000;
+    mov.f32 %ss2, 0f00000000;
+    mov.u32 %i, %me;
+L_mc1:
+    setp.ge.u32 %p, %i, %dim;
+    @%p bra L_mc1_end;
+    mul.wide.u32 %off, %i, 4;
+    add.u64 %a, %pysh, %off;
+    ld.global.f32 %fs, [%a];
+    fma.rn.f32 %ss1, %fs, %fs, %ss1;
+
+    mov.f32 %fm, 0f00000000;
+    @%hascpu add.u64 %a, %pycpu, %off;
+    @%hascpu ld.global.f32 %fm, [%a];
+    mov.u32 %s, 0;
+L_mc1_k:
+    setp.ge.u32 %p, %s, %kgpu;
+    @%p bra L_mc1_kdone;
+    mul.wide.u32 %off, %s, 4;
+    add.u64 %a, %pw, %off;
+    ld.global.nc.f32 %fw, [%a];
+    mad.lo.u32 %t, %s, %dim, %i;
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %b, %pymoe, %off;
+    ld.global.f32 %f, [%b];
+    fma.rn.f32 %fm, %f, %fw, %fm;
+    add.u32 %s, %s, 1;
+    bra.uni L_mc1_k;
+L_mc1_kdone:
+    shl.b32 %t, %i, 2;
+    add.u32 %t, %t, %sm_moe;
+    st.shared.f32 [%t], %fm;
+    fma.rn.f32 %ss2, %fm, %fm, %ss2;
+    add.u32 %i, %i, %T;
+    bra.uni L_mc1;
+L_mc1_end:
+    #WARPSUM %ss1, %r, %ft
+    #WARPSUM %ss2, %r, %ft
+    shr.u32 %t, %me, 5;
+    shl.b32 %t, %t, 2;
+    add.u32 %r, %t, %sm_red;
+    st.shared.f32 [%r], %ss1;
+    st.shared.f32 [%r + 128], %ss2;
+    bar.sync 0;
+    mov.f32 %ss1, 0f00000000;
+    mov.f32 %ss2, 0f00000000;
+    mov.u32 %i, 0;
+    mov.u32 %r, %sm_red;
+L_mc1_w:
+    ld.shared.f32 %f, [%r];
+    add.f32 %ss1, %ss1, %f;
+    ld.shared.f32 %f, [%r + 128];
+    add.f32 %ss2, %ss2, %f;
+    add.u32 %r, %r, 4;
+    add.u32 %i, %i, 1;
+    setp.lt.u32 %p, %i, %nw;
+    @%p bra L_mc1_w;
+    div.rn.f32 %ss1, %ss1, %fdim;
+    add.f32 %ss1, %ss1, %eps;
+    sqrt.rn.f32 %ss1, %ss1;
+    rcp.rn.f32 %sc1, %ss1;
+    div.rn.f32 %ss2, %ss2, %fdim;
+    add.f32 %ss2, %ss2, %eps;
+    sqrt.rn.f32 %ss2, %ss2;
+    rcp.rn.f32 %sc2, %ss2;
+
+    // Pass 2: comb[i] = y_sh[i]*sc1*p1[i] + moe_sum[i]*sc2*p2[i], overwrite g4m_sm[i], accumulate ss(comb)
+    mov.f32 %ss1, 0f00000000;
+    mov.u32 %i, %me;
+L_mc2:
+    setp.ge.u32 %p, %i, %dim;
+    @%p bra L_mc2_end;
+    mul.wide.u32 %off, %i, 4;
+    add.u64 %a, %pysh, %off;
+    ld.global.f32 %fs, [%a];
+    add.u64 %a, %pp1, %off;
+    ld.global.nc.f32 %fw, [%a];
+    mul.rn.f32 %fs, %fs, %sc1;
+    mul.rn.f32 %fs, %fs, %fw;
+    shl.b32 %t, %i, 2;
+    add.u32 %t, %t, %sm_moe;
+    ld.shared.f32 %fm, [%t];
+    add.u64 %a, %pp2, %off;
+    ld.global.nc.f32 %fw, [%a];
+    mul.rn.f32 %fm, %fm, %sc2;
+    mul.rn.f32 %fm, %fm, %fw;
+    add.rn.f32 %f, %fs, %fm;
+    st.shared.f32 [%t], %f;
+    fma.rn.f32 %ss1, %f, %f, %ss1;
+    add.u32 %i, %i, %T;
+    bra.uni L_mc2;
+L_mc2_end:
+    #WARPSUM %ss1, %r, %ft
+    shr.u32 %t, %me, 5;
+    shl.b32 %t, %t, 2;
+    add.u32 %r, %t, %sm_red;
+    st.shared.f32 [%r], %ss1;
+    bar.sync 0;
+    mov.f32 %ss1, 0f00000000;
+    mov.u32 %i, 0;
+    mov.u32 %r, %sm_red;
+L_mc2_w:
+    ld.shared.f32 %f, [%r];
+    add.f32 %ss1, %ss1, %f;
+    add.u32 %r, %r, 4;
+    add.u32 %i, %i, 1;
+    setp.lt.u32 %p, %i, %nw;
+    @%p bra L_mc2_w;
+    div.rn.f32 %ss1, %ss1, %fdim;
+    add.f32 %ss1, %ss1, %eps;
+    sqrt.rn.f32 %ss1, %ss1;
+    rcp.rn.f32 %sc1, %ss1;
+
+    // Pass 3: x[i] = (x[i] + comb[i] * sc1 * post_w[i]) * layer_scale, accumulate ss(x)
+    mov.f32 %ss2, 0f00000000;
+    mov.u32 %i, %me;
+L_mc3:
+    setp.ge.u32 %p, %i, %dim;
+    @%p bra L_mc3_end;
+    mul.wide.u32 %off, %i, 4;
+    shl.b32 %t, %i, 2;
+    add.u32 %t, %t, %sm_moe;
+    ld.shared.f32 %f, [%t];
+    add.u64 %a, %ppw, %off;
+    ld.global.nc.f32 %fw, [%a];
+    mul.rn.f32 %f, %f, %sc1;
+    mul.rn.f32 %f, %f, %fw;
+    add.u64 %b, %px, %off;
+    ld.global.f32 %fx, [%b];
+    add.rn.f32 %fx, %fx, %f;
+    mul.rn.f32 %fx, %fx, %lscale;
+    st.global.f32 [%b], %fx;
+    st.shared.f32 [%t], %fx;
+    fma.rn.f32 %ss2, %fx, %fx, %ss2;
+    add.u32 %i, %i, %T;
+    bra.uni L_mc3;
+L_mc3_end:
+    @!%hash bra L_mc_done;
+    #WARPSUM %ss2, %r, %ft
+    shr.u32 %t, %me, 5;
+    shl.b32 %t, %t, 2;
+    add.u32 %r, %t, %sm_red;
+    st.shared.f32 [%r], %ss2;
+    bar.sync 0;
+    mov.f32 %ss2, 0f00000000;
+    mov.u32 %i, 0;
+    mov.u32 %r, %sm_red;
+L_mc3_w:
+    ld.shared.f32 %f, [%r];
+    add.f32 %ss2, %ss2, %f;
+    add.u32 %r, %r, 4;
+    add.u32 %i, %i, 1;
+    setp.lt.u32 %p, %i, %nw;
+    @%p bra L_mc3_w;
+    div.rn.f32 %ss2, %ss2, %fdim;
+    add.f32 %ss2, %ss2, %eps;
+    sqrt.rn.f32 %ss2, %ss2;
+    rcp.rn.f32 %sc2, %ss2;
+
+    mov.u32 %i, %me;
+L_mc4:
+    setp.ge.u32 %p, %i, %dim;
+    @%p bra L_mc_done;
+    shl.b32 %t, %i, 2;
+    add.u32 %t, %t, %sm_moe;
+    ld.shared.f32 %fx, [%t];
+    mul.wide.u32 %off, %i, 4;
+    add.u64 %a, %pnw, %off;
+    ld.global.nc.f32 %fw, [%a];
+    mul.rn.f32 %fx, %fx, %sc2;
+    mul.rn.f32 %fx, %fx, %fw;
+    add.u64 %b, %ph, %off;
+    st.global.f32 [%b], %fx;
+    add.u32 %i, %i, %T;
+    bra.uni L_mc4;
+L_mc_done:
+    ret;
+}
+
+// ---------------------------------------------------------------------
+// gemma4_softcap(x, n, cap): in-place x[i] = cap * tanh(x[i] / cap).
+// Stable for all x via tanh(u) = copysign((1 - exp(-2|u|)) / (1 + exp(-2|u|)), u).
+// ---------------------------------------------------------------------
+.visible .entry gemma4_softcap(
+    .param .u64 p_x, .param .u32 p_n, .param .f32 p_cap)
+{
+    .reg .pred %p, %neg;
+    .reg .b32 %i, %n, %t;
+    .reg .b64 %x, %off;
+    .reg .f32 %v, %u, %au, %e, %num, %den, %cap, %icap;
+
+    ld.param.u64 %x, [p_x];
+    ld.param.u32 %n, [p_n];
+    ld.param.f32 %cap, [p_cap];
+    #GIDX %i, %t
+    setp.ge.u32 %p, %i, %n;
+    @%p bra L_sc_done;
+    mul.wide.u32 %off, %i, 4;
+    add.u64 %x, %x, %off;
+    ld.global.f32 %v, [%x];
+    rcp.rn.f32 %icap, %cap;
+    mul.rn.f32 %u, %v, %icap;
+    setp.lt.f32 %neg, %u, 0f00000000;
+    abs.f32 %au, %u;
+    add.f32 %au, %au, %au;
+    #EXPNEG %e, %au
+    sub.f32 %num, $(f32 1.0), %e;
+    add.f32 %den, $(f32 1.0), %e;
+    div.rn.f32 %v, %num, %den;
+    @%neg neg.f32 %v, %v;
+    mul.rn.f32 %v, %v, %cap;
+    st.global.f32 [%x], %v;
+L_sc_done:
+    ret;
+}

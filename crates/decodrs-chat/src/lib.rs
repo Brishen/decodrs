@@ -8,6 +8,7 @@
 
 mod effort;
 pub mod format;
+pub mod gemma;
 pub mod inkling;
 mod inkling_parser;
 mod inkling_tool;
@@ -21,6 +22,7 @@ pub mod stream;
 pub mod template;
 
 pub use format::{detect_format, ChatFormat, ContinueKind, MessageParser, ParseStart, QwenFormat};
+pub use gemma::Gemma4Format;
 pub use inkling::InklingFormat;
 pub use inkling_parser::InklingParser;
 pub use qwen3_format::Qwen3Format;

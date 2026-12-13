@@ -262,6 +262,7 @@
 #![allow(clippy::chunks_exact_to_as_chunks)]
 
 pub mod cpu;
+pub mod gemma4;
 pub mod gpu;
 pub mod hparams;
 pub mod inkling;

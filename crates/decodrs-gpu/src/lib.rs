@@ -29,6 +29,7 @@
 
 pub mod cpu;
 pub mod fused;
+pub mod gemma4;
 pub mod host;
 pub mod ink;
 pub mod nv;

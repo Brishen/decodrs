@@ -20,11 +20,13 @@ pub(crate) struct Stage {
     /// a stream of its own for copies from the other device, so that they
     /// order against the default stream only through events
     pub side: CUstream,
+    /// reusable event synchronizing side-stream uploads into the default stream
+    pub side_ev: CUevent,
 }
 
 impl Default for Stage {
     fn default() -> Self {
-        Stage { ptr: std::ptr::null_mut(), used: 0, events: Vec::new(), events_used: 0, side: std::ptr::null_mut() }
+        Stage { ptr: std::ptr::null_mut(), used: 0, events: Vec::new(), events_used: 0, side: std::ptr::null_mut(), side_ev: std::ptr::null_mut() }
     }
 }
 
@@ -68,6 +70,28 @@ impl NvBackend {
         unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), at, data.len()) };
         self.stage.used += (data.len() + 63) & !63;
         cu!(self, (self.cu.memcpy_htod_async)(p, at as *const c_void, data.len(), std::ptr::null_mut()));
+        Ok(())
+    }
+
+    pub(crate) fn upload_staged_on_stream(&mut self, dst: View, data: &[u8], stream: CUstream) -> Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        self.enter()?;
+        let p = self.ptr(dst, data.len())?;
+        if self.stage.ptr.is_null() {
+            let mut h = std::ptr::null_mut();
+            cu!(self, (self.cu.mem_alloc_host)(&mut h, STAGE_BYTES));
+            self.stage.ptr = h;
+        }
+        if self.stage.used + data.len() > STAGE_BYTES {
+            cu!(self, (self.cu.ctx_synchronize)());
+            self.stage.used = 0;
+        }
+        let at = unsafe { (self.stage.ptr as *mut u8).add(self.stage.used) };
+        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), at, data.len()) };
+        self.stage.used += (data.len() + 63) & !63;
+        cu!(self, (self.cu.memcpy_htod_async)(p, at as *const c_void, data.len(), stream));
         Ok(())
     }
 

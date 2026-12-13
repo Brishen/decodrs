@@ -1,0 +1,321 @@
+// attention_g512: exact (f32) attention for head dims up to 512 with the K
+// and V rows shared between the query heads of a KV head: `attention_g2`
+// (kernels/attn2.ptx) with 512 threads, chunks of 16 keys and up to 16
+// query heads per KV head, for ONE query token per CTA.
+//
+// Gemma 4's full layers have 16 query heads on a single KV head of dim 512.
+// `attention_h512` runs one CTA per (head, key split), so the 16 heads read
+// the same cache rows 16 times: at a depth of 8192 that is 268 MB per layer
+// and token, and the decode pass is bound by exactly that. Here a CTA serves
+// all G = n_head / n_head_kv heads of one KV head and loads each K and V
+// row once.
+//
+//   grid.x = kv_head*nsplit + split, grid.y = query token t, 512 threads.
+//   Query t is at absolute position last = n_kv - n_tok + t and sees keys
+//   first..=last, first = max(last + 1, win) - win (win = 0xffffffff: all);
+//   this CTA handles keys
+//   [first + split*klen, min(first + (split+1)*klen, last+1)).
+//   klen must be a multiple of 16; G <= 16; hd <= 512.
+//
+// Per chunk of 16 keys (the structure of attention_g2):
+//   A:  warp w takes key j+w; lane L holds its dims L, L+32, .. (16 for
+//       hd = 512) and, for each head g, sums their products with q[g]:
+//       partial[g][w][L]. The key row was requested one chunk earlier
+//       (KLOAD), so its DRAM latency hides behind the chunk in between.
+//   A2: thread 16g + w (< 256) adds the 32 partials of score (g, key j+w)
+//       in lane order (rows of 33 words: no bank conflict), masks keys past
+//       the range, and updates head g's online softmax (m, l) with the 15
+//       other threads of its half warp: weights p[g][w], rescale factor f[g].
+//   B:  thread i owns output dim i of all heads: acc[g] = acc[g]*f[g] +
+//       sum_w p[g][w] * V[j+w][i]; the 16 value elements were requested one
+//       chunk earlier as well (VLOAD).
+// Result: part[((t*n_head + kvh*G + g)*nsplit + split)] = { m, l, acc[hd] },
+// merged by attn_merge (launched 512 wide) exactly as attention_h512's.
+//
+// Dynamic shared memory, 67648 bytes (one CTA per SM):
+//   q[16][512] f32 | partial[16][16][33] f32 | p[16][16] f32 | f[16] f32
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+
+#def GMAX 16
+#def SP_OFF 32768
+#def P_OFF $(SP_OFF + 16 * 2112)
+#def F_OFF $(P_OFF + 1024)
+
+.extern .shared .align 16 .b8 ag5_sm[];
+
+// Request key row min(first + warp, jend - 1) (this lane's 16 elements, raw
+// f16) into %hn.
+#macro KLOAD5 first
+    add.u32 %jj, $(first), %warp;
+    add.u32 %c, %jend, -1;
+    min.u32 %jj, %jj, %c;
+    cvt.u64.u32 %off, %jj;
+    mul.lo.u64 %off, %off, %kstride;
+    add.u64 %a, %kb, %off;
+    mul.wide.u32 %off, %lane, 2;
+    add.u64 %a, %a, %off;
+#rep i 0 16
+    @%dv$(i) ld.global.u16 %hn$(i), [%a + $(64 * i)];
+#endrep
+#endmacro
+
+// Request this thread's dim of value rows min(first + w, jend - 1), w < 16
+// (raw f16) into %vn.
+#macro VLOAD5 first
+    add.u32 %c, %jend, -1;
+#rep wi 0 16
+    add.u32 %jj, $(first), $(wi);
+    min.u32 %jj, %jj, %c;
+    cvt.u64.u32 %off, %jj;
+    mul.lo.u64 %off, %off, %kstride;
+    add.u64 %off, %off, %vb;
+    ld.global.u16 %vn$(wi), [%off];
+#endrep
+#endmacro
+
+.visible .entry attention_g512(
+    .param .u64 p_q, .param .u64 p_kc, .param .u64 p_vc, .param .u64 p_part,
+    .param .u32 p_ntok, .param .u32 p_nkv, .param .u32 p_nhead, .param .u32 p_nheadkv,
+    .param .u32 p_hd, .param .f32 p_scale, .param .u32 p_nsplit, .param .u32 p_klen,
+    .param .u32 p_win)
+{
+    .reg .pred %p, %valid, %own, %a2, %lead, %live, %dv<16>;
+    .reg .f32 %kf<16>;
+    .reg .f32 %qv<16>;
+    .reg .f32 %v<16>;
+    .reg .f32 %acc<$(GMAX)>;
+    .reg .b32 %me, %lane, %warp, %hd, %kvh, %sp, %tk, %nh, %G, %j, %jend, %jj, %c, %t, %u, %r, %base, %g, %w;
+    .reg .b64 %kb, %vb, %a, %off, %kstride;
+    .reg .f32 %f, %ft, %s, %m, %l, %mnew, %pj, %scale, %pw<16>;
+    .reg .b16 %hn<16>, %vn<16>;
+
+    ld.param.u32 %hd, [p_hd];
+    ld.param.u32 %nh, [p_nhead];
+    ld.param.f32 %scale, [p_scale];
+    mov.u32 %me, %tid.x;
+    and.b32 %lane, %me, 31;
+    shr.u32 %warp, %me, 5;
+    setp.lt.u32 %own, %me, %hd;
+    setp.lt.u32 %a2, %me, 256;       // the eight warps that run A2
+    shr.u32 %g, %me, 4;              // A2: head ...
+    and.b32 %w, %me, 15;             //     ... and key within the chunk
+    mov.u32 %base, ag5_sm;
+    ld.param.u32 %t, [p_nsplit];
+    mov.u32 %u, %ctaid.x;
+    div.u32 %kvh, %u, %t;
+    rem.u32 %sp, %u, %t;
+    mov.u32 %tk, %ctaid.y;
+    ld.param.u32 %t, [p_nheadkv];
+    div.u32 %G, %nh, %t;             // query heads per KV head
+    setp.lt.u32 %live, %g, %G;       // A2 lane group of a real head
+    and.pred %live, %live, %a2;
+    setp.eq.u32 %lead, %w, 0;
+    and.pred %lead, %lead, %live;    // one thread per head keeps the record
+
+    // key range
+    ld.param.u32 %t, [p_klen];
+    mul.lo.u32 %j, %sp, %t;
+    add.u32 %jend, %j, %t;
+    ld.param.u32 %t, [p_nkv];
+    ld.param.u32 %u, [p_ntok];
+    sub.u32 %t, %t, %u;
+    add.u32 %t, %t, %tk;
+    add.u32 %t, %t, 1;               // last + 1
+    ld.param.u32 %u, [p_win];
+    max.u32 %c, %t, %u;
+    sub.u32 %c, %c, %u;              // first visible key
+    add.u32 %j, %j, %c;
+    add.u32 %jend, %jend, %c;
+    min.u32 %jend, %jend, %t;
+
+    // the G queries -> shared: q[g][i] at g*2048 + 4*i; dims past hd are 0
+    // (their key element is 0 as well, but 0 * garbage could be NaN)
+    mul.lo.u32 %u, %kvh, %G;         // first query head of this KV head
+    mad.lo.u32 %t, %tk, %nh, %u;
+    mul.lo.u32 %t, %t, %hd;
+    add.u32 %t, %t, %me;
+    mul.wide.u32 %off, %t, 4;
+    ld.param.u64 %a, [p_q];
+    add.u64 %a, %a, %off;
+    mul.wide.u32 %off, %hd, 4;       // one head further
+    shl.b32 %r, %me, 2;
+    add.u32 %r, %r, %base;
+#rep gi 0 GMAX
+    setp.le.u32 %p, %G, $(gi);
+    @%p bra L_q_done;
+    mov.f32 %f, 0f00000000;
+    @%own ld.global.f32 %f, [%a];
+    st.shared.f32 [%r + $(gi * 2048)], %f;
+    add.u64 %a, %a, %off;
+#endrep
+L_q_done:
+    bar.sync 0;
+
+    // K/V bases of this KV head; row stride in bytes
+    mul.lo.u32 %u, %kvh, %hd;
+    mul.wide.u32 %off, %u, 2;
+    ld.param.u64 %kb, [p_kc];
+    add.u64 %kb, %kb, %off;
+    ld.param.u64 %vb, [p_vc];
+    add.u64 %vb, %vb, %off;
+    ld.param.u32 %t, [p_nheadkv];
+    mul.lo.u32 %t, %t, %hd;
+    mul.wide.u32 %kstride, %t, 2;
+    mul.wide.u32 %off, %me, 2;
+    add.u64 %vb, %vb, %off;          // this thread's dim of row 0
+
+    // lane L covers dims L, L+32, .. (16 for hd = 512)
+#rep i 0 16
+    add.u32 %c, %lane, $(32 * i);
+    setp.lt.u32 %dv$(i), %c, %hd;
+#endrep
+    #KLOAD5 %j
+    @!%own bra L_v0_done;
+    #VLOAD5 %j
+L_v0_done:
+
+    mov.f32 %m, 0fFF800000;          // -inf   (A2 threads only)
+    mov.f32 %l, 0f00000000;
+#rep gi 0 GMAX
+    mov.f32 %acc$(gi), 0f00000000;
+#endrep
+    setp.ge.u32 %p, %j, %jend;
+    @%p bra L_store;
+L_chunk:
+    // ---- A: partial dot products of key j + warp with the G queries -------
+#rep i 0 16
+    mov.f32 %kf$(i), 0f00000000;
+    @%dv$(i) cvt.f32.f16 %kf$(i), %hn$(i);
+#endrep
+    add.u32 %t, %j, 16;
+    #KLOAD5 %t
+    shl.b32 %r, %lane, 2;
+    add.u32 %r, %r, %base;
+    mul.lo.u32 %u, %warp, 132;
+    shl.b32 %t, %lane, 2;
+    add.u32 %u, %u, %t;
+    add.u32 %u, %u, %base;           // partial[g][warp][lane] at SP_OFF + g*2112 + warp*132 + 4*lane
+#rep gi 0 GMAX
+    setp.le.u32 %p, %G, $(gi);
+    @%p bra L_a_done;
+#rep i 0 16
+    ld.shared.f32 %qv$(i), [%r + $(gi * 2048 + 128 * i)];
+#endrep
+    mov.f32 %s, 0f00000000;
+#rep i 0 16
+    fma.rn.f32 %s, %kf$(i), %qv$(i), %s;
+#endrep
+    st.shared.f32 [%u + $(SP_OFF + gi * 2112)], %s;
+#endrep
+L_a_done:
+    // values for B: thread i owns dim i of V[j .. j+16], requested a chunk
+    // ago; request the next chunk's now
+    @!%own bra L_v_done;
+#rep wi 0 16
+    cvt.f32.f16 %v$(wi), %vn$(wi);
+#endrep
+    add.u32 %t, %j, 16;
+    #VLOAD5 %t
+L_v_done:
+    bar.sync 0;
+
+    // ---- A2: thread 16g + w finishes score (g, key j+w); softmax per head --
+    @!%a2 bra L_a2_done;
+    mul.lo.u32 %t, %g, 2112;
+    mul.lo.u32 %u, %w, 132;
+    add.u32 %t, %t, %u;
+    add.u32 %t, %t, %base;           // partial[g][w][0]
+    mov.f32 %s, 0f00000000;
+#rep i 0 32
+    ld.shared.f32 %ft, [%t + $(SP_OFF + 4 * i)];
+    add.f32 %s, %s, %ft;
+#endrep
+    mul.f32 %s, %s, %scale;
+    add.u32 %jj, %j, %w;
+    setp.lt.u32 %valid, %jj, %jend;
+    mov.f32 %f, 0fFF800000;
+    selp.f32 %s, %s, %f, %valid;
+    // max over the head's 16 lanes (xor 8, 4, 2, 1 stays inside the half warp)
+    mov.f32 %mnew, %s;
+#rep st 0 4
+    mov.b32 %u, %mnew;
+    shfl.sync.bfly.b32 %u, %u, $(8 >> st), 31, 0xffffffff;
+    mov.b32 %ft, %u;
+    max.f32 %mnew, %mnew, %ft;
+#endrep
+    max.f32 %mnew, %mnew, %m;
+    sub.f32 %f, %m, %mnew;
+    #EXP %f, %f
+    sub.f32 %pj, %s, %mnew;
+    #EXP %pj, %pj
+    mov.f32 %s, %pj;                 // sum of the head's weights
+#rep st 0 4
+    mov.b32 %u, %s;
+    shfl.sync.bfly.b32 %u, %u, $(8 >> st), 31, 0xffffffff;
+    mov.b32 %ft, %u;
+    add.f32 %s, %s, %ft;
+#endrep
+    fma.rn.f32 %l, %l, %f, %s;
+    mov.f32 %m, %mnew;
+    shl.b32 %t, %me, 2;
+    add.u32 %t, %t, %base;
+    @%live st.shared.f32 [%t + $(P_OFF)], %pj;
+    shl.b32 %t, %g, 2;
+    add.u32 %t, %t, %base;
+    @%lead st.shared.f32 [%t + $(F_OFF)], %f;
+L_a2_done:
+    bar.sync 0;
+
+    // ---- B: acc[g] = acc[g]*f[g] + sum_w p[g][w] * V[j+w][me] ---------------
+    @!%own bra L_b_done;
+#rep gi 0 GMAX
+    setp.le.u32 %p, %G, $(gi);
+    @%p bra L_b_done;
+    ld.shared.f32 %f, [%base + $(F_OFF + 4 * gi)];
+#rep k 0 4
+    ld.shared.v4.f32 {%pw$(4*k), %pw$(4*k+1), %pw$(4*k+2), %pw$(4*k+3)}, [%base + $(P_OFF + 64 * gi + 16 * k)];
+#endrep
+    mul.f32 %acc$(gi), %acc$(gi), %f;
+#rep wi 0 16
+    fma.rn.f32 %acc$(gi), %pw$(wi), %v$(wi), %acc$(gi);
+#endrep
+#endrep
+L_b_done:
+    add.u32 %j, %j, 16;
+    setp.lt.u32 %p, %j, %jend;
+    @%p bra L_chunk;
+
+L_store:
+    // part record of (t, head, split): { m, l, acc[hd] }, head = kvh*G + g
+    mul.lo.u32 %u, %kvh, %G;
+    mad.lo.u32 %t, %tk, %nh, %u;
+    ld.param.u32 %u, [p_nsplit];
+    mad.lo.u32 %t, %t, %u, %sp;      // record index of g = 0
+    add.u32 %c, %hd, 2;
+    mul.lo.u32 %t, %t, %c;
+    mul.wide.u32 %off, %t, 4;
+    ld.param.u64 %a, [p_part];
+    add.u64 %a, %a, %off;
+    mul.lo.u32 %t, %u, %c;           // records of one head: nsplit * (hd + 2)
+    mul.wide.u32 %kstride, %t, 4;
+    // the lead thread of head g stores that head's (m, l)
+    cvt.u64.u32 %off, %g;
+    mul.lo.u64 %off, %off, %kstride;
+    add.u64 %off, %off, %a;
+    @%lead st.global.f32 [%off], %m;
+    @%lead st.global.f32 [%off + 4], %l;
+    mul.wide.u32 %off, %me, 4;
+#rep gi 0 GMAX
+    setp.le.u32 %p, %G, $(gi);
+    @%p bra L_ret;
+    add.u64 %kb, %a, %off;
+    @%own st.global.f32 [%kb + 8], %acc$(gi);
+    add.u64 %a, %a, %kstride;
+#endrep
+L_ret:
+    ret;
+}

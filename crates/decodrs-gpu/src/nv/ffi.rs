@@ -137,6 +137,8 @@ cuda_api! {
     mem_free = "cuMemFree_v2": fn(CUdeviceptr);
     mem_alloc_host = "cuMemAllocHost_v2": fn(*mut *mut c_void, usize);
     mem_free_host = "cuMemFreeHost": fn(*mut c_void);
+    mem_host_register = "cuMemHostRegister_v2": fn(*mut c_void, usize, c_uint);
+    mem_host_unregister = "cuMemHostUnregister": fn(*mut c_void);
     memcpy_htod = "cuMemcpyHtoD_v2": fn(CUdeviceptr, *const c_void, usize);
     memcpy_dtoh = "cuMemcpyDtoH_v2": fn(*mut c_void, CUdeviceptr, usize);
     memcpy_htod_async = "cuMemcpyHtoDAsync_v2": fn(CUdeviceptr, *const c_void, usize, CUstream);

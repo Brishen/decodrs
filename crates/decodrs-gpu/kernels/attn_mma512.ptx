@@ -1,0 +1,578 @@
+// `attn_mma` (kernels/attn_mma.ptx: flash attention on the tensor cores) for
+// head dim 512, with the sliding window of `attn_mma_win` built in:
+//
+//   out[t, h, :] = sum_j softmax_j(scale * <q[t,h], K[j,kvh]>) * V[j,kvh]
+//   over keys j = max(p + 1, win) - win ..= p,  p = n_kv - n_tok + t
+//   (win = 0xffffffff: no window)
+//
+// Read attn_mma.ptx first; what is different here and why:
+//
+// * A warp cannot hold 16 rows x 512 dims of output (256 f32 accumulators a
+//   thread, the limit is 255 registers). So TWO warps share 16 query rows:
+//   warp 2p serves dims 0..255 of pair p's rows, warp 2p + 1 dims 256..511.
+//   Each computes the part of the scores that its 256 dims contribute
+//   (32 mma), the two swap their partial sums through shared memory (one
+//   pair-wide barrier per block) and add them, mine + other, which is the
+//   same f32 sum in both warps: both then run the identical mask / online
+//   softmax / P and each accumulates O for its own 256 dims (32 mma). That
+//   is the minimum of 128 mma per (16 rows, 16 keys) and 128 accumulators a
+//   thread, as in attn_mma. The partial sums are written to one of two
+//   buffers by block parity, so a warp cannot overwrite what its partner has
+//   not read yet (it would have to pass the next block's barrier first).
+// * A block's K and V are 16 KiB each. Query fragments (8 KiB a warp), a
+//   ring of whole blocks and the exchange buffers do not fit 99 KiB for 4
+//   compute warps, so the ring holds HALF blocks: slots of 64 fragments,
+//   filled K(b), V(b), K(b+1), ... Three slots (the copiers run up to a
+//   block ahead). Readers release a block's K slot after S and its V slot
+//   after O. Counters and barriers count half blocks.
+// * One row of K or V is two 512-byte loads per copier warp.
+//
+// With Gemma's full layers (16 query heads, ONE KV head) a pair is the 16
+// heads of one token: every K and V block is fetched and laid out once per
+// CTA for all 16 heads of its W/2 tokens, and the other CTAs' copies of the
+// same rows come out of L2 (they all walk the cache from key 0 together).
+//
+// Numerics: as attn_mma (Q and P rounded to f16, f32 accumulation); see
+// tests/gemma_attn.rs for the bound.
+//
+// grid.x = row tile (16 * W/2 rows), grid.y = KV head,
+// block = 32 * (W + NCOP), W = 2 or 4.
+// Dynamic shared memory: 32768 (Q) + 3 * 16896 (ring) + 16 + 8192 (exchange).
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+
+#def QBYTES 32768
+#def FRAG 264
+#def SLOT $(64 * FRAG)
+#def NRING 3
+#def NCOP 4
+#def XCH $(QBYTES + NRING * SLOT + 16)
+
+.extern .shared .align 16 .b8 a5_sm[];
+
+// Copier c: request its rows of block `blk` (keys i = c mod NCOP of K into
+// %ck, key pairs c mod NCOP of V into %cv; both half rows of each). Issued
+// a half block before the rows are laid out, so that the ~1000 cycles a
+// global load takes pass while the copier stores the other half block and
+// waits for its slot. Rows past n_kv repeat the last one (they are masked).
+#macro CKLOAD blk
+    shl.b32 %key, $(blk), 4;
+    add.u32 %key, %key, %k0;
+    add.u32 %x, %key, %g;            // first key of this copier in the block
+#rep m 0 $(16 / NCOP)
+    add.u32 %z, %x, $(NCOP * m);
+    min.u32 %z, %z, %u;
+    mul.wide.u32 %off, %z, %stride;
+    add.u64 %a, %kcb, %off;
+    ld.global.v4.u32 {%ck$(8*m), %ck$(8*m+1), %ck$(8*m+2), %ck$(8*m+3)}, [%a];
+    ld.global.v4.u32 {%ck$(8*m+4), %ck$(8*m+5), %ck$(8*m+6), %ck$(8*m+7)}, [%a + 512];
+#endrep
+#endmacro
+#macro CVLOAD blk
+    shl.b32 %key, $(blk), 4;
+    add.u32 %key, %key, %k0;
+    mad.lo.u32 %x, %g, 2, %key;      // first key of pair c
+#rep pr 0 $(8 / NCOP)
+#rep h 0 2
+    add.u32 %z, %x, $(2 * NCOP * pr + h);
+    min.u32 %z, %z, %u;
+    mul.wide.u32 %off, %z, %stride;
+    add.u64 %a, %vcb, %off;
+    ld.global.v4.u32 {%cv$(16*pr+8*h), %cv$(16*pr+8*h+1), %cv$(16*pr+8*h+2), %cv$(16*pr+8*h+3)}, [%a];
+    ld.global.v4.u32 {%cv$(16*pr+8*h+4), %cv$(16*pr+8*h+5), %cv$(16*pr+8*h+6), %cv$(16*pr+8*h+7)}, [%a + 512];
+#endrep
+#endrep
+#endmacro
+
+.visible .entry attn_mma512(
+    .param .u64 p_q, .param .u64 p_kc, .param .u64 p_vc, .param .u64 p_out,
+    .param .u32 p_ntok, .param .u32 p_nkv, .param .u32 p_nhead, .param .u32 p_nheadkv,
+    .param .f32 p_scale, .param .u32 p_win)
+{
+    .reg .pred %p, %q, %okA, %okB, %lead0;
+    .reg .b32 %me, %T, %lane, %warp, %nw, %np, %pair, %half, %g, %t, %base, %ntok, %nkv, %nh, %nkvh, %G, %kvh;
+    .reg .b32 %rows, %R0, %x, %z, %e, %u, %nblk, %kb, %hb, %posA, %posB, %pmin, %qs, %rd, %rdk, %rdv, %rdkoff, %rdvoff, %ready, %key, %stride;
+    .reg .b32 %win, %k0, %stA, %stB, %smax, %span, %xmine, %xother, %xa;
+    .reg .b64 %qA, %qB, %oA, %oB, %a, %off, %kcb, %vcb;
+    .reg .f32 %scale, %f, %ft, %mA, %mB, %MA, %MB, %MAn, %MBn, %lA, %lB, %fA, %fB, %zf;
+    .reg .b16 %hp<8>;
+    .reg .b32 %pa<4>, %r;
+    .reg .b32 %qv<16>, %bv<16>, %cv<32>, %ck<32>, %nb;
+    .reg .f32 %s<8>, %sx<8>, %o<128>;
+    .reg .b32 %w<8>;
+
+    mov.u32 %me, %tid.x;
+    mov.u32 %T, %ntid.x;
+    and.b32 %lane, %me, 31;
+    shr.u32 %warp, %me, 5;
+    shr.u32 %nw, %T, 5;
+    add.u32 %nw, %nw, $(0 - NCOP);   // compute warps
+    shr.u32 %np, %nw, 1;             // pairs of them: 16 rows each
+    shr.u32 %g, %lane, 2;
+    and.b32 %t, %lane, 3;
+    mov.u32 %base, a5_sm;
+    add.u32 %ready, %base, $(QBYTES + NRING * SLOT);
+    ld.param.u32 %ntok, [p_ntok];
+    ld.param.u32 %nkv, [p_nkv];
+    ld.param.u32 %nh, [p_nhead];
+    ld.param.u32 %nkvh, [p_nheadkv];
+    div.u32 %G, %nh, %nkvh;
+    mov.u32 %kvh, %ctaid.y;
+    mul.lo.u32 %rows, %ntok, %G;     // query rows of one KV head
+    mov.u32 %R0, %ctaid.x;
+    mul.lo.u32 %R0, %R0, %np;
+    shl.b32 %R0, %R0, 4;
+    // blocks of 16 keys this CTA needs: up to the position of its last row
+    shl.b32 %x, %np, 4;
+    add.u32 %x, %x, %R0;
+    min.u32 %x, %x, %rows;
+    add.u32 %x, %x, -1;
+    div.u32 %x, %x, %G;              // token of the last row
+    sub.u32 %z, %nkv, %ntok;
+    add.u32 %x, %x, %z;
+    add.u32 %x, %x, 16;              // pos + 1 + 15
+    shr.u32 %nblk, %x, 4;
+    // first block: the one holding the first visible key of the first row
+    ld.param.u32 %win, [p_win];
+    div.u32 %x, %R0, %G;
+    add.u32 %x, %x, %z;
+    add.u32 %x, %x, 1;
+    max.u32 %x, %x, %win;
+    sub.u32 %x, %x, %win;
+    shr.u32 %x, %x, 4;
+    sub.u32 %nblk, %nblk, %x;        // blocks of this CTA
+    shl.b32 %k0, %x, 4;              // its first key
+    setp.lt.u32 %p, %me, 4;
+    shl.b32 %x, %me, 2;
+    add.u32 %x, %x, %ready;
+    mov.u32 %e, 0;
+    @%p st.shared.u32 [%x], %e;      // one "half blocks ready" counter per copier
+
+    setp.ge.u32 %p, %warp, %nw;
+    @%p bra L_copier;
+
+    // =================================================== compute warps
+    setp.eq.u32 %lead0, %lane, 0;
+    ld.param.f32 %scale, [p_scale];
+    shr.u32 %pair, %warp, 1;
+    and.b32 %half, %warp, 1;
+    shl.b32 %x, %pair, 4;
+    add.u32 %x, %x, %R0;             // first row of the pair
+    add.u32 %u, %rows, -1;
+    min.u32 %e, %x, %u;
+    div.u32 %e, %e, %G;
+    add.u32 %pmin, %e, %z;           // smallest position in the pair
+    add.u32 %e, %x, 15;
+    min.u32 %e, %e, %u;
+    div.u32 %e, %e, %G;
+    add.u32 %e, %e, %z;
+    add.u32 %e, %e, 1;
+    max.u32 %e, %e, %win;
+    sub.u32 %smax, %e, %win;         // latest window start in the pair
+    // blocks whose first key k has (k - smax) < span (unsigned) need no
+    // mask: they start at or after every row's window and end at or
+    // before every row's position
+    sub.s32 %e, %pmin, %smax;
+    add.s32 %e, %e, -14;
+    max.s32 %span, %e, 0;
+#rep i 0 2
+#if i == 0
+    add.u32 %e, %x, %g;
+    setp.lt.u32 %okA, %e, %rows;
+#else
+    add.u32 %e, %x, %g;
+    add.u32 %e, %e, 8;
+    setp.lt.u32 %okB, %e, %rows;
+#endif
+    min.u32 %e, %e, %u;
+    div.u32 %key, %e, %G;            // token
+    rem.u32 %e, %e, %G;              // head within the group
+    mad.lo.u32 %e, %kvh, %G, %e;     // query head
+    mad.lo.u32 %e, %key, %nh, %e;
+    mul.wide.u32 %off, %e, 2048;     // * hd * 4
+    mul.wide.u32 %a, %t, 8;
+    add.u64 %off, %off, %a;          // + 2t elements
+    mul.wide.u32 %a, %half, 1024;
+    add.u64 %off, %off, %a;          // + this warp's 256 dims
+#if i == 0
+    add.u32 %posA, %key, %z;
+    add.u32 %stA, %posA, 1;
+    max.u32 %stA, %stA, %win;
+    sub.u32 %stA, %stA, %win;        // first visible key of the row
+    sub.u32 %posA, %posA, %stA;      // key x is visible iff x - stA <= posA (unsigned)
+    ld.param.u64 %qA, [p_q];
+    add.u64 %qA, %qA, %off;
+    ld.param.u64 %oA, [p_out];
+    add.u64 %oA, %oA, %off;
+#else
+    add.u32 %posB, %key, %z;
+    add.u32 %stB, %posB, 1;
+    max.u32 %stB, %stB, %win;
+    sub.u32 %stB, %stB, %win;
+    sub.u32 %posB, %posB, %stB;
+    ld.param.u64 %qB, [p_q];
+    add.u64 %qB, %qB, %off;
+    ld.param.u64 %oB, [p_out];
+    add.u64 %oB, %oB, %off;
+#endif
+#endrep
+
+    // ---- the warp's half of its 16 queries -> 16 A fragments (f16, times scale)
+    shl.b32 %qs, %warp, 13;
+    add.u32 %qs, %qs, %base;
+    shl.b32 %x, %lane, 4;
+    add.u32 %qs, %qs, %x;
+#rep ks 0 16
+#rep h 0 4
+#if h % 2 == 0
+    ld.global.f32 %f, [%qA + $(64 * ks + 32 * (h / 2))];
+    ld.global.f32 %ft, [%qA + $(64 * ks + 32 * (h / 2) + 4)];
+#else
+    ld.global.f32 %f, [%qB + $(64 * ks + 32 * (h / 2))];
+    ld.global.f32 %ft, [%qB + $(64 * ks + 32 * (h / 2) + 4)];
+#endif
+    mul.f32 %f, %f, %scale;
+    mul.f32 %ft, %ft, %scale;
+    cvt.rn.f16.f32 %hp0, %f;
+    cvt.rn.f16.f32 %hp1, %ft;
+    mov.b32 %qv$(h), {%hp0, %hp1};
+#endrep
+    st.shared.v4.u32 [%qs + $(512 * ks)], {%qv0, %qv1, %qv2, %qv3};
+#endrep
+    bar.sync 0;
+
+#rep i 0 128
+    mov.f32 %o$(i), 0f00000000;
+#endrep
+    mov.f32 %zf, 0f00000000;
+    mov.f32 %MA, $(f32 -1e30);
+    mov.f32 %MB, $(f32 -1e30);
+    mov.f32 %lA, 0f00000000;
+    mov.f32 %lB, 0f00000000;
+    // lane slot of a fragment, in this warp's half of a slot's fragments
+    shl.b32 %rdkoff, %lane, 3;
+    add.u32 %rdkoff, %rdkoff, %base;
+    add.u32 %rdkoff, %rdkoff, $(QBYTES);
+    mad.lo.u32 %rdvoff, %half, $(32 * FRAG), %rdkoff;   // O fragments 32 half ..
+    mad.lo.u32 %rdkoff, %half, $(16 * FRAG), %rdkoff;   // S steps 16 half ..
+    // partial-score exchange: [block parity][warp] 32 lanes x 32 bytes
+    shl.b32 %x, %lane, 5;
+    add.u32 %x, %x, %base;
+    add.u32 %x, %x, $(XCH);
+    shl.b32 %e, %warp, 10;
+    add.u32 %xmine, %x, %e;
+    xor.b32 %e, %warp, 1;
+    shl.b32 %e, %e, 10;
+    add.u32 %xother, %x, %e;
+
+    mov.u32 %kb, 0;
+L_block:
+    shl.b32 %hb, %kb, 1;
+    // Only lane 0 reads the counters (see attn_mma.ptx)
+L_wait:
+    @%lead0 ld.volatile.shared.v4.u32 {%w0, %w1, %w2, %w3}, [%ready];
+#rep ci 1 NCOP
+    min.u32 %w0, %w0, %w$(ci);
+#endrep
+    setp.le.u32 %p, %w0, %hb;
+    and.pred %p, %p, %lead0;
+    vote.sync.any.pred %p, %p, 0xffffffff;
+    @%p bra L_wait;
+    rem.u32 %e, %hb, $(NRING);
+    mad.lo.u32 %rdk, %e, $(SLOT), %rdkoff;
+
+    // ---- this warp's part of S = Q K^T for the block's 16 keys
+#rep kg 0 4
+#rep i 0 4
+    ld.shared.v4.u32 {%qv$(4*i), %qv$(4*i+1), %qv$(4*i+2), %qv$(4*i+3)}, [%qs + $(512 * (4 * kg + i))];
+#rep kf 0 2
+    ld.shared.v2.u32 {%bv$(4*i+2*kf), %bv$(4*i+2*kf+1)}, [%rdk + $((kf * 32 + 4 * kg + i) * FRAG)];
+#endrep
+#endrep
+#rep i 0 4
+#rep kf 0 2
+#if (kg == 0) && (i == 0)
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%s$(4*kf), %s$(4*kf+1), %s$(4*kf+2), %s$(4*kf+3)}, {%qv$(4*i), %qv$(4*i+1), %qv$(4*i+2), %qv$(4*i+3)}, {%bv$(4*i+2*kf), %bv$(4*i+2*kf+1)}, {%zf, %zf, %zf, %zf};
+#else
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%s$(4*kf), %s$(4*kf+1), %s$(4*kf+2), %s$(4*kf+3)}, {%qv$(4*i), %qv$(4*i+1), %qv$(4*i+2), %qv$(4*i+3)}, {%bv$(4*i+2*kf), %bv$(4*i+2*kf+1)}, {%s$(4*kf), %s$(4*kf+1), %s$(4*kf+2), %s$(4*kf+3)};
+#endif
+#endrep
+#endrep
+#endrep
+
+    // ---- release the K slot
+#rep ri 0 NRING
+    setp.eq.u32 %p, %e, $(ri);
+    @!%p bra L_arrk$(ri);
+    bar.arrive $(1 + ri), %T;
+L_arrk$(ri):
+#endrep
+
+    // ---- S = mine + the partner's part
+    and.b32 %x, %kb, 1;
+    shl.b32 %x, %x, 12;
+    add.u32 %xa, %xmine, %x;
+    st.shared.v4.f32 [%xa], {%s0, %s1, %s2, %s3};
+    st.shared.v4.f32 [%xa + 16], {%s4, %s5, %s6, %s7};
+#rep pi 0 2
+    setp.eq.u32 %p, %pair, $(pi);
+    @!%p bra L_px$(pi);
+    bar.sync $(1 + NRING + pi), 64;
+L_px$(pi):
+#endrep
+    add.u32 %xa, %xother, %x;
+    ld.shared.v4.f32 {%sx0, %sx1, %sx2, %sx3}, [%xa];
+    ld.shared.v4.f32 {%sx4, %sx5, %sx6, %sx7}, [%xa + 16];
+#rep i 0 8
+    add.f32 %s$(i), %s$(i), %sx$(i);
+#endrep
+
+    // ---- causal and window mask, only where the block reaches the pair's
+    // positions or lies (partly) before a row's window
+    shl.b32 %key, %kb, 4;
+    add.u32 %key, %key, %k0;
+    sub.u32 %x, %key, %smax;
+    setp.lt.u32 %p, %x, %span;
+    @%p bra L_nomask;
+    shl.b32 %x, %t, 1;
+    add.u32 %key, %key, %x;          // key of c0 in fragment 0
+#rep kf 0 2
+#rep c 0 2
+    sub.u32 %x, %key, %stA;
+    add.u32 %x, %x, $(8 * kf + c);
+    setp.gt.u32 %p, %x, %posA;
+    selp.f32 %s$(4*kf+c), 0fFF800000, %s$(4*kf+c), %p;
+    sub.u32 %x, %key, %stB;
+    add.u32 %x, %x, $(8 * kf + c);
+    setp.gt.u32 %p, %x, %posB;
+    selp.f32 %s$(4*kf+2+c), 0fFF800000, %s$(4*kf+2+c), %p;
+#endrep
+#endrep
+L_nomask:
+
+    // ---- row maxima over the 4 lanes that hold a row
+    max.f32 %mA, %s0, %s1;
+    max.f32 %ft, %s4, %s5;
+    max.f32 %mA, %mA, %ft;
+    max.f32 %mB, %s2, %s3;
+    max.f32 %ft, %s6, %s7;
+    max.f32 %mB, %mB, %ft;
+#rep st 0 2
+    mov.b32 %r, %mA;
+    shfl.sync.bfly.b32 %r, %r, $(1 << st), 31, 0xffffffff;
+    mov.b32 %ft, %r;
+    max.f32 %mA, %mA, %ft;
+    mov.b32 %r, %mB;
+    shfl.sync.bfly.b32 %r, %r, $(1 << st), 31, 0xffffffff;
+    mov.b32 %ft, %r;
+    max.f32 %mB, %mB, %ft;
+#endrep
+    max.f32 %MAn, %MA, %mA;
+    max.f32 %MBn, %MB, %mB;
+    setp.gt.f32 %p, %MAn, %MA;
+    setp.gt.f32 %q, %MBn, %MB;
+    or.pred %p, %p, %q;
+    vote.sync.any.pred %p, %p, 0xffffffff;
+    @!%p bra L_norescale;
+    // some row's maximum moved: rescale what was accumulated under the old one
+    setp.gt.f32 %p, %MAn, %MA;
+    sub.f32 %fA, %MA, %MAn;
+    #EXP %fA, %fA
+    selp.f32 %fA, %fA, 0f3F800000, %p;
+    setp.gt.f32 %q, %MBn, %MB;
+    sub.f32 %fB, %MB, %MBn;
+    #EXP %fB, %fB
+    selp.f32 %fB, %fB, 0f3F800000, %q;
+#rep nf 0 32
+    mul.f32 %o$(4*nf), %o$(4*nf), %fA;
+    mul.f32 %o$(4*nf+1), %o$(4*nf+1), %fA;
+    mul.f32 %o$(4*nf+2), %o$(4*nf+2), %fB;
+    mul.f32 %o$(4*nf+3), %o$(4*nf+3), %fB;
+#endrep
+    mul.f32 %lA, %lA, %fA;
+    mul.f32 %lB, %lB, %fB;
+    mov.f32 %MA, %MAn;
+    mov.f32 %MB, %MBn;
+L_norescale:
+
+    // ---- P = exp(S - max): f16 pairs in A-fragment order, row sums
+#rep kf 0 2
+#rep c 0 4
+#if c < 2
+    sub.f32 %f, %s$(4*kf+c), %MA;
+    #EXP %f, %f
+    add.f32 %lA, %lA, %f;
+#else
+    sub.f32 %f, %s$(4*kf+c), %MB;
+    #EXP %f, %f
+    add.f32 %lB, %lB, %f;
+#endif
+    cvt.rn.f16.f32 %hp$(4*kf+c), %f;
+#endrep
+    mov.b32 %pa$(2*kf), {%hp$(4*kf), %hp$(4*kf+1)};
+    mov.b32 %pa$(2*kf+1), {%hp$(4*kf+2), %hp$(4*kf+3)};
+#endrep
+
+    // ---- wait for the block's V slot
+    add.u32 %hb, %hb, 1;
+L_waitv:
+    @%lead0 ld.volatile.shared.v4.u32 {%w0, %w1, %w2, %w3}, [%ready];
+#rep ci 1 NCOP
+    min.u32 %w0, %w0, %w$(ci);
+#endrep
+    setp.le.u32 %p, %w0, %hb;
+    and.pred %p, %p, %lead0;
+    vote.sync.any.pred %p, %p, 0xffffffff;
+    @%p bra L_waitv;
+    rem.u32 %e, %hb, $(NRING);
+    mad.lo.u32 %rdv, %e, $(SLOT), %rdvoff;
+
+    // ---- O += P V for this warp's 256 dims
+#rep ng 0 4
+#rep i 0 8
+    ld.shared.v2.u32 {%bv$(2*i), %bv$(2*i+1)}, [%rdv + $((8 * ng + i) * FRAG)];
+#endrep
+#rep i 0 8
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%o$(4*(8*ng+i)), %o$(4*(8*ng+i)+1), %o$(4*(8*ng+i)+2), %o$(4*(8*ng+i)+3)}, {%pa0, %pa1, %pa2, %pa3}, {%bv$(2*i), %bv$(2*i+1)}, {%o$(4*(8*ng+i)), %o$(4*(8*ng+i)+1), %o$(4*(8*ng+i)+2), %o$(4*(8*ng+i)+3)};
+#endrep
+#endrep
+
+    // ---- release the V slot
+#rep ri 0 NRING
+    setp.eq.u32 %p, %e, $(ri);
+    @!%p bra L_arrv$(ri);
+    bar.arrive $(1 + ri), %T;
+L_arrv$(ri):
+#endrep
+    add.u32 %kb, %kb, 1;
+    setp.lt.u32 %p, %kb, %nblk;
+    @%p bra L_block;
+
+    // ---- normalise and store
+#rep st 0 2
+    mov.b32 %r, %lA;
+    shfl.sync.bfly.b32 %r, %r, $(1 << st), 31, 0xffffffff;
+    mov.b32 %ft, %r;
+    add.f32 %lA, %lA, %ft;
+    mov.b32 %r, %lB;
+    shfl.sync.bfly.b32 %r, %r, $(1 << st), 31, 0xffffffff;
+    mov.b32 %ft, %r;
+    add.f32 %lB, %lB, %ft;
+#endrep
+    rcp.rn.f32 %lA, %lA;
+    rcp.rn.f32 %lB, %lB;
+#rep nf 0 32
+    mul.f32 %o$(4*nf), %o$(4*nf), %lA;
+    mul.f32 %o$(4*nf+1), %o$(4*nf+1), %lA;
+    mul.f32 %o$(4*nf+2), %o$(4*nf+2), %lB;
+    mul.f32 %o$(4*nf+3), %o$(4*nf+3), %lB;
+    @%okA st.global.f32 [%oA + $(32 * nf)], %o$(4*nf);
+    @%okA st.global.f32 [%oA + $(32 * nf + 4)], %o$(4*nf+1);
+    @%okB st.global.f32 [%oB + $(32 * nf)], %o$(4*nf+2);
+    @%okB st.global.f32 [%oB + $(32 * nf + 4)], %o$(4*nf+3);
+#endrep
+    ret;
+
+    // ========================================================= copiers
+    // Copier c moves keys i = c mod NCOP of a block's K and key pairs
+    // c mod NCOP of its V; a lane holds 16 bytes (8 dims) of each half row.
+L_copier:
+    bar.sync 0;
+    sub.u32 %g, %warp, %nw;          // copier index c
+    shl.b32 %x, %g, 2;
+    add.u32 %ready, %ready, %x;      // its counter
+    mul.lo.u32 %stride, %nkvh, 1024; // bytes from one position's row to the next
+    mul.wide.u32 %off, %kvh, 1024;
+    mul.wide.u32 %a, %lane, 16;
+    add.u64 %off, %off, %a;
+    ld.param.u64 %kcb, [p_kc];
+    add.u64 %kcb, %kcb, %off;
+    ld.param.u64 %vcb, [p_vc];
+    add.u64 %vcb, %vcb, %off;
+    add.u32 %u, %nkv, -1;
+    mov.u32 %kb, 0;
+    #CKLOAD %kb
+    #CVLOAD %kb
+L_cblock:
+    // ------------------------------------------------ K: half block 2 kb
+    shl.b32 %hb, %kb, 1;
+    rem.u32 %e, %hb, $(NRING);
+    setp.lt.u32 %p, %hb, $(NRING);
+    @%p bra L_cfreek;
+#rep ri 0 NRING
+    setp.eq.u32 %p, %e, $(ri);
+    @!%p bra L_csynck$(ri);
+    bar.sync $(1 + ri), %T;
+L_csynck$(ri):
+#endrep
+L_cfreek:
+    mad.lo.u32 %rd, %e, $(SLOT), %base;
+    add.u32 %rd, %rd, $(QBYTES);
+    // key i = c + NCOP*m is key g = i & 7 of fragment group kf = i >> 3;
+    // of half row hh this lane holds words 4L..4L+3, i.e. step
+    // 16 hh + (L >> 1), half L & 1, lane t = 0..3 of the reader:
+    // -> fragment (kf*32 + step), slot (g*4 + t), word L & 1
+    shr.u32 %x, %lane, 1;
+    mad.lo.u32 %x, %x, $(FRAG), %rd;
+    and.b32 %z, %lane, 1;
+    shl.b32 %z, %z, 2;
+    add.u32 %x, %x, %z;
+    shl.b32 %z, %g, 5;
+    add.u32 %x, %x, %z;              // + c*32
+#rep m 0 $(16 / NCOP)
+#rep hh 0 2
+#rep tt 0 4
+    st.shared.u32 [%x + $(((m / 2) * 32 + hh * 16) * FRAG + (m % 2) * 128 + 8 * tt)], %ck$(8*m+4*hh+tt);
+#endrep
+#endrep
+#endrep
+    add.u32 %hb, %hb, 1;
+    st.volatile.shared.u32 [%ready], %hb;
+    add.u32 %nb, %kb, 1;
+    #CKLOAD %nb
+
+    // -------------------------------------------- V: half block 2 kb + 1
+    rem.u32 %e, %hb, $(NRING);
+    setp.lt.u32 %p, %hb, $(NRING);
+    @%p bra L_cfreev;
+#rep ri 0 NRING
+    setp.eq.u32 %p, %e, $(ri);
+    @!%p bra L_csyncv$(ri);
+    bar.sync $(1 + ri), %T;
+L_csyncv$(ri):
+#endrep
+L_cfreev:
+    mad.lo.u32 %rd, %e, $(SLOT), %base;
+    add.u32 %rd, %rd, $(QBYTES);
+    // V'[pair][n] = {V[2 pair][n], V[2 pair + 1][n]}: pair c + NCOP*pr is
+    // lane t = c, word pr of the reader; of half row hh this lane holds dims
+    // n = 256 hh + 8L + i: fragment 32 hh + L, slot (i*4 + t)
+    mad.lo.u32 %x, %lane, $(FRAG), %rd;
+    shl.b32 %z, %g, 3;
+    add.u32 %x, %x, %z;              // + c*8
+#rep pr 0 $(8 / NCOP)
+#rep hh 0 2
+#rep m 0 4
+    and.b32 %w$(2*m), %cv$(16*pr+4*hh+m), 0xFFFF;
+    shl.b32 %z, %cv$(16*pr+8+4*hh+m), 16;
+    or.b32 %w$(2*m), %w$(2*m), %z;
+    shr.u32 %w$(2*m+1), %cv$(16*pr+4*hh+m), 16;
+    and.b32 %z, %cv$(16*pr+8+4*hh+m), 0xFFFF0000;
+    or.b32 %w$(2*m+1), %w$(2*m+1), %z;
+#endrep
+#rep i 0 8
+    st.shared.u32 [%x + $(hh * 32 * FRAG + 32 * i + 4 * pr)], %w$(i);
+#endrep
+#endrep
+#endrep
+    add.u32 %hb, %hb, 1;
+    st.volatile.shared.u32 [%ready], %hb;
+    #CVLOAD %nb
+    add.u32 %kb, %kb, 1;
+    setp.lt.u32 %p, %kb, %nblk;
+    @%p bra L_cblock;
+    ret;
+}

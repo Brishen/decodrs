@@ -146,6 +146,7 @@ impl ChatFormat for QwenFormat {
     }
 }
 
+static GEMMA4: crate::gemma::Gemma4Format = crate::gemma::Gemma4Format;
 static INKLING: InklingFormat = InklingFormat;
 static QWEN3: crate::qwen3_format::Qwen3Format = crate::qwen3_format::Qwen3Format;
 static QWEN4: Qwen4Format = Qwen4Format;
@@ -153,6 +154,6 @@ static QWEN: QwenFormat = QwenFormat;
 
 /// Pick the format from the chat template source (Qwen when nothing else matches).
 pub fn detect_format(template: &str) -> &'static dyn ChatFormat {
-    let all: [&'static dyn ChatFormat; 4] = [&INKLING, &QWEN3, &QWEN4, &QWEN];
+    let all: [&'static dyn ChatFormat; 5] = [&GEMMA4, &INKLING, &QWEN3, &QWEN4, &QWEN];
     all.into_iter().find(|f| f.matches(template)).unwrap_or(&QWEN)
 }

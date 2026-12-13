@@ -198,7 +198,8 @@ server path on an RTX 3080 and was first called bonsai-rs after that model. Mode
   [`docs/qwen4-35b-accuracy.md`](docs/qwen4-35b-accuracy.md))
 - Gemma 4 26B-A4B QAT (arch `gemma4`, Unsloth `UD-Q4_K_XL`, 100% native 32x64 `Q4_0` PTX kernels
   with zero-copy pinned async PCIe LRU paged experts, compacted SWA KV cache, and grouped
-  multi-token MoE prefill)
+  multi-token MoE prefill); see [`docs/gemma4-26b-a4b-port.md`](docs/gemma4-26b-a4b-port.md)
+  (includes CPU vs GPU placement benchmarks and an RTX 5060 Ti `sm_120` rebuild guide)
 
 Crates (`crates/*`):
 - `decodrs-api`    shared `Engine` and `Forward` traits

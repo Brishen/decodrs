@@ -487,8 +487,11 @@ fn find_ptxas() -> Option<PathBuf> {
 
 fn main() {
     println!("cargo:rerun-if-env-changed=PTXAS");
+    println!("cargo:rerun-if-env-changed=DECODRS_CUDA_ARCH");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=kernels");
+    let cuda_arch = env::var("DECODRS_CUDA_ARCH").ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "sm_86".to_string());
+    let arch_flag = format!("-arch={}", cuda_arch.trim());
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let kdir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap()).join("kernels");
     let ptxas = find_ptxas();
@@ -517,7 +520,7 @@ fn main() {
             // which undoes software pipelining of shared loads)
             let opt = expanded.lines().find_map(|l| l.trim().strip_prefix("// ptxas: ")).map(|o| o.trim().to_string()).unwrap_or_else(|| "-O3".to_string());
             let res = Command::new(ptxas)
-                .args(["-arch=sm_86", opt.as_str(), "-m64"])
+                .args([arch_flag.as_str(), opt.as_str(), "-m64"])
                 .arg(&ptx_path)
                 .arg("-o")
                 .arg(&cubin)

@@ -260,7 +260,7 @@ pub fn mem_plan_with(gguf: &GgufFile, hp: &Hparams, chunk: usize, mtp: bool) -> 
     // partials (one record of head_dim + 2 per query head), mat-vec partial sums
     // (and the device allocator rounding each of the few large buffers up to its page)
     let backend = chunk * (hp.n_ff * 2 + hp.n_head * (hp.n_embd_head_k + 2) * 4) + 32 * MIB;
-    let arena = chunk * SlotWidths::new(hp).per_token() * 4 + hp.n_vocab * 4 + backend + draft::decode_bytes(hp);
+    let arena = chunk * SlotWidths::new(hp).per_token() * 4 + MAX_LOGIT_ROWS * hp.n_vocab * 4 + backend + draft::decode_bytes(hp);
     MemPlan { weights, state, per_ctx_token, arena, mtp: head.map(|h| h.0).unwrap_or(0) }
 }
 
@@ -553,7 +553,14 @@ pub struct GpuModel<B: Backend> {
     /// every matrix is PTQ1_0 (else block-quantised, and only the general
     /// pass runs)
     ptq: bool,
+    /// one layer's conv window and delta-net state, for the speculative rows
+    /// of [`GpuModel::eval_spec`] (allocated on first use)
+    spec_state: Option<Buf>,
 }
+
+/// Most logit rows one pass returns ([`GpuModel::eval_spec`]: the token and
+/// up to `MAX_LOGIT_ROWS - 1` drafts).
+pub const MAX_LOGIT_ROWS: usize = 9;
 
 fn tensor<'a>(g: &'a GgufFile, name: &str) -> Result<&'a TensorInfo, ModelError> {
     g.tensor(name).ok_or_else(|| ModelError::MissingTensor(name.into()))
@@ -815,7 +822,7 @@ impl<B: Backend> GpuModel<B> {
         let kv_row = kv_w * 2; // bytes of one position's K (or V) row
         let kv = be.alloc((n_attn * 2 * opts.n_ctx * kv_row).max(4)).map_err(dev)?;
         let widths = SlotWidths::new(&hp);
-        let arena = be.alloc(opts.chunk * widths.per_token() * 4 + hp.n_vocab * 4).map_err(dev)?;
+        let arena = be.alloc(opts.chunk * widths.per_token() * 4 + MAX_LOGIT_ROWS * hp.n_vocab * 4).map_err(dev)?;
         let mut off = 0usize;
         let mut slot = |w: usize| {
             let v = arena.at_f32(off);
@@ -1022,7 +1029,13 @@ impl<B: Backend> GpuModel<B> {
         // llama.cpp ties the head to the embedding table when output.weight
         // is absent; that table is latent here, so refuse rather than guess.
         ld.be.place_hint(hp.n_layer, hp.n_layer + 1).map_err(dev)?;
-        let output = ld.stack(&["output.weight".to_string()], e, &[hp.n_vocab])?;
+        // no output.weight: llama.cpp ties the head to the embedding table.
+        // A block-quantised table is plain rows and serves as is; a PTQ1_0
+        // one is latent (Hadamard-folded the other way), so that is refused.
+        let output = match (g.tensor("output.weight"), QFmt::from_ggml(te.ggml_type)) {
+            (None, Some(_)) if te.dims == [e as u64, hp.n_vocab as u64] => ld.stack_q(&["token_embd.weight".to_string()], &[te], e)?,
+            _ => ld.stack(&["output.weight".to_string()], e, &[hp.n_vocab])?,
+        };
         let mut weights = ld.weights;
         let mtp = match mtp_il {
             Some(il) => {
@@ -1074,11 +1087,17 @@ impl<B: Backend> GpuModel<B> {
             mtp,
             wide,
             ptq,
+            spec_state: None,
         })
     }
 
     pub fn hparams(&self) -> &Hparams {
         &self.hp
+    }
+
+    /// Most tokens one pass takes ([`GpuOptions::chunk`] at load).
+    pub fn chunk_capacity(&self) -> usize {
+        self.chunk_capacity
     }
 
     /// Every matrix is PTQ1_0. Otherwise (block-quantised weights) only the
@@ -1185,7 +1204,7 @@ impl<B: Backend> GpuModel<B> {
         let n_chunks = tokens.len().div_ceil(self.opts.chunk);
         for (i, chunk) in tokens.chunks(self.opts.chunk).enumerate() {
             let last = i + 1 == n_chunks;
-            let r = self.forward(chunk, last, trace.as_deref_mut()).and_then(|_| self.mtp_after_chunk(chunk, self.n_past));
+            let r = self.forward(chunk, last as usize, 0, trace.as_deref_mut()).and_then(|_| self.mtp_after_chunk(chunk, self.n_past));
             if let Err(e) = r {
                 self.poisoned = true;
                 return Err(e.to_string());
@@ -1210,9 +1229,16 @@ impl<B: Backend> GpuModel<B> {
     /// One pass of `tokens.len() <= chunk` tokens at positions `n_past..`.
     /// Queues everything; with `want_logits` the last token's logits end up
     /// in `slots.logits`.
-    fn forward(&mut self, tokens: &[u32], want_logits: bool, trace: Option<&mut (dyn FnMut(TraceItem<'_>) + '_)>) -> DevResult<()> {
+    /// `logit_rows`: the logits of that many last tokens end up in
+    /// `slots.logits` (at most [`MAX_LOGIT_ROWS`]). `spec`: the last `spec`
+    /// tokens are speculative: they are evaluated (and their keys and values
+    /// stored) but the recurrent state is left as it is after the others
+    /// (their recurrence runs on `spec_state`, which must then be allocated).
+    fn forward(&mut self, tokens: &[u32], logit_rows: usize, spec: usize, trace: Option<&mut (dyn FnMut(TraceItem<'_>) + '_)>) -> DevResult<()> {
         self.touch_state();
-        let GpuModel { be, hp, layers, slots: s, prof, embd, host_embd, gguf, embd_fold, rope, out_norm, output, n_past, .. } = self;
+        debug_assert!(logit_rows <= MAX_LOGIT_ROWS.min(tokens.len()) && spec < tokens.len() && (spec == 0 || self.spec_state.is_some()));
+        let GpuModel { be, hp, layers, slots: s, prof, embd, host_embd, gguf, embd_fold, rope, out_norm, output, n_past, spec_state, .. } = self;
+        let nc = tokens.len() - spec;
         let n = tokens.len();
         let p0 = *n_past;
         let e = hp.n_embd;
@@ -1274,7 +1300,14 @@ impl<B: Backend> GpuModel<B> {
                     }
                     r.emit(l, "beta", be_, nv)?;
                     r.emit(l, "alpha", al, nv)?;
-                    op!("conv_silu", conv_silu(qkv, g.conv_state, g.conv, cv, n, conv_dim, hp.ssm_d_conv));
+                    op!("conv_silu", conv_silu(qkv, g.conv_state, g.conv, cv, nc, conv_dim, hp.ssm_d_conv));
+                    if let (true, Some(ss)) = (spec > 0, *spec_state) {
+                        // the speculative rows continue from a copy of the window
+                        let cs = ss.at_f32(0);
+                        r.be.copy(g.conv_state, cs, hp.conv_state_len() * 4)?;
+                        r.be.conv_silu(qkv.add_f32(nc * conv_dim), cs, g.conv, cv.add_f32(nc * conv_dim), spec, conv_dim, hp.ssm_d_conv)?;
+                        r.tick("conv_silu")?;
+                    }
                     if r.trace.is_some() {
                         let y = r.be.download_f32(cv, n * conv_dim)?;
                         r.emit_host(l, "conv_output_silu", &y);
@@ -1290,8 +1323,15 @@ impl<B: Backend> GpuModel<B> {
                     }
                     op!(
                         "gdn_delta",
-                        gdn_delta(&GdnArgs { qkv: cv, alpha: al, beta: be_, dt_bias: g.dt_bias, a: g.a, state: g.s_state, out: go, n_tok: n, hk: nk, hv: nv, s: d, eps })
+                        gdn_delta(&GdnArgs { qkv: cv, alpha: al, beta: be_, dt_bias: g.dt_bias, a: g.a, state: g.s_state, out: go, n_tok: nc, hk: nk, hv: nv, s: d, eps })
                     );
+                    if let (true, Some(ss)) = (spec > 0, *spec_state) {
+                        let st = ss.at_f32(hp.conv_state_len());
+                        r.be.copy(g.s_state, st, hp.gdn_state_len() * 4)?;
+                        let a = GdnArgs { qkv: cv.add_f32(nc * conv_dim), alpha: al.add_f32(nc * nv), beta: be_.add_f32(nc * nv), dt_bias: g.dt_bias, a: g.a, state: st, out: go.add_f32(nc * value_dim), n_tok: spec, hk: nk, hv: nv, s: d, eps };
+                        r.be.gdn_delta(&a)?;
+                        r.tick("gdn_delta")?;
+                    }
                     r.emit(l, "gdn_output", go, value_dim)?;
                     let regroup = g.grouped.then_some((d, nk, nv / nk));
                     let xin = match g.out.fold {
@@ -1390,20 +1430,87 @@ impl<B: Backend> GpuModel<B> {
             op!("norm", norm(NormKind::Rms, s.x, e, s.h, n, e, Some(*out_norm), eps));
             r.emit(None, "result_norm", s.h, e)?;
         }
-        if want_logits {
+        if logit_rows > 0 {
             let r_n = r.n;
-            r.n = 1;
-            let last = (n - 1) * e;
+            r.n = logit_rows;
+            let last = (n - logit_rows) * e;
             let xin = if r.trace.is_some() {
                 r.fold(output.fold, s.h.add_f32(last), s.xh, e)?
             } else {
                 r.norm_fold(s.x.add_f32(last), s.h, s.xh, false, e, *out_norm, eps, output.fold)?
             };
             r.n = r_n;
-            output.apply(r.be, xin, s.logits, 1)?;
+            output.apply(r.be, xin, s.logits, logit_rows)?;
             r.tick("linear lm_head")?;
         }
         Ok(())
+    }
+
+    /// One general pass of `tokens` (at most a chunk) with the checks and
+    /// bookkeeping of `eval`: `spec` trailing speculative tokens (not
+    /// committed: `n_past` advances by the others), the logits of the last
+    /// `logit_rows` tokens left in `slots.logits`.
+    fn pass(&mut self, tokens: &[u32], logit_rows: usize, spec: usize) -> Result<(), String> {
+        if tokens.is_empty() || tokens.len() > self.chunk_capacity {
+            return Err(format!("a pass takes 1..={} tokens, not {}", self.chunk_capacity, tokens.len()));
+        }
+        if self.poisoned {
+            return Err("a device error interrupted an earlier eval; reset() or restore() first".into());
+        }
+        if self.n_past + tokens.len() > self.opts.n_ctx {
+            return Err(format!("context overflow: {} tokens at position {} exceed n_ctx {}", tokens.len(), self.n_past, self.opts.n_ctx));
+        }
+        if let Some(bad) = tokens.iter().find(|t| **t as usize >= self.hp.n_vocab) {
+            return Err(format!("token id {bad} out of range (n_vocab {})", self.hp.n_vocab));
+        }
+        if spec > 0 && self.spec_state.is_none() {
+            let n = self.hp.conv_state_len() + self.hp.gdn_state_len();
+            self.spec_state = Some(self.be.alloc(n * 4).map_err(|e| e.to_string())?);
+        }
+        let r = self.flush().and_then(|_| {
+            self.check_snapshots(&tokens[..tokens.len() - spec]);
+            self.forward(tokens, logit_rows, spec, None)
+        });
+        if let Err(e) = r {
+            self.poisoned = true;
+            return Err(e.to_string());
+        }
+        let nc = tokens.len() - spec;
+        self.n_past += nc;
+        self.history.extend_from_slice(&tokens[..nc]);
+        Ok(())
+    }
+
+    /// Draft verification: evaluate `pre` (tokens already accepted whose
+    /// recurrent update is still owed), `token`, and speculatively `drafts`
+    /// after it, in one pass. Commits `pre` and `token` (`n_past` advances by
+    /// `pre.len() + 1`); the drafts leave the recurrent state alone, so an
+    /// accepted draft is passed as `pre` of the next call. Returns the logits
+    /// after `token` and after each draft (the `k` best, 0 = all), exactly as
+    /// evaluating them one by one would give them.
+    pub fn eval_spec(&mut self, pre: &[u32], token: u32, drafts: &[u32], k: usize) -> Result<Vec<Logits>, String> {
+        let rows = 1 + drafts.len();
+        if rows > MAX_LOGIT_ROWS {
+            return Err(format!("at most {} drafts per pass", MAX_LOGIT_ROWS - 1));
+        }
+        let tokens: Vec<u32> = pre.iter().copied().chain(std::iter::once(token)).chain(drafts.iter().copied()).collect();
+        self.pass(&tokens, rows, drafts.len())?;
+        let n_vocab = self.hp.n_vocab;
+        let lv = self.slots.logits;
+        let out = if k > 0 && k < n_vocab {
+            self.be.top_candidates_rows(lv, n_vocab, k, rows).map(|v| v.into_iter().map(Logits::Sparse).collect())
+        } else {
+            (0..rows).map(|j| self.be.download_f32(lv.add_f32(j * n_vocab), n_vocab).map(Logits::Dense)).collect()
+        };
+        out.map_err(|e| e.to_string())
+    }
+
+    /// Evaluate `tokens` (at most a chunk) and return the most likely next
+    /// token, without copying the logits to the host (a draft model's step).
+    pub fn eval_argmax(&mut self, tokens: &[u32]) -> Result<u32, String> {
+        self.pass(tokens, 1, 0)?;
+        let v = self.be.argmax_rows(self.slots.logits, self.hp.n_vocab, 1).map_err(|e| e.to_string())?;
+        Ok(v[0])
     }
 
     /// The recurrent state is about to change outside the wide pass.

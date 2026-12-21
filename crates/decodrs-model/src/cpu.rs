@@ -275,7 +275,9 @@ impl CpuModel {
         let output_norm = vec_f32("output_norm.weight", n_embd)?;
         // llama.cpp ties the head to the embedding table when output.weight is
         // absent; that table is latent here, so refuse rather than guess.
-        let output = linear("output.weight", n_embd, hp.n_vocab)?;
+        // (a block-quantised table is plain rows: tied to it, as llama.cpp does)
+        let tied = gguf.tensor("output.weight").is_none() && !matches!(tok_embd.ggml_type, ggml_type::PTQ1_0 | ggml_type::F32 | ggml_type::F16 | ggml_type::BF16);
+        let output = linear(if tied { "token_embd.weight" } else { "output.weight" }, n_embd, hp.n_vocab)?;
 
         Ok(Self {
             gguf,

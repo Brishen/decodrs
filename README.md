@@ -95,8 +95,9 @@ once, and `--backend gpu2` uses two cards. Add `--port 8080` (the default) or an
 | Ternary Bonsai 2 27B, a replica per card | 2x 3090 | `decodrs-server -m Ternary-Bonsai-2-27B-PTQ1_0-mtp.gguf --backend gpu2 -np 8 -c 32768` |
 | Qwen3-0.6B, many short requests | 1x 3090 | `decodrs-server -m qwen3-0.6b-q8_0.gguf -np 64 -c 4096` |
 | Qwen3.5-27B dense, K-quants (e.g. Gliese Q5_K_M), one slot | 1x 3090 | `DECODRS_PASS_REPLAY=1 decodrs-server -m Gliese-Qwen3.5-27B-Abliterated-Caption.Q5_K_M.gguf -c 32768` |
+| Qwen3.5-27B dense, K-quants, drafted by its 0.8B sibling (fastest single request) | 2x 3090 | `DECODRS_PASS_REPLAY=1 decodrs-server -m Gliese-Qwen3.5-27B-Abliterated-Caption.Q5_K_M.gguf -md Gliese-Qwen3.5-0.8B-Abliterated-Caption.Q8_0.gguf -c 32768 --backend gpu2` |
 | Qwen3.5-27B dense, K-quants, 16 requests at once (most throughput) | 2x 3090 | `DECODRS_PASS_REPLAY=1 decodrs-server -m Gliese-Qwen3.5-27B-Abliterated-Caption.Q5_K_M.gguf -c 8192 -np 16 --backend gpu2 --placement replica` |
-| Qwen3.5-27B dense, K-quants, layers and FFNs split (fastest single request) | 2x 3090 | `DECODRS_PASS_REPLAY=1 decodrs-server -m Gliese-Qwen3.5-27B-Abliterated-Caption.Q5_K_M.gguf -c 32768 --backend gpu2` |
+| Qwen3.5-27B dense, K-quants, layers and FFNs split, no draft model | 2x 3090 | `DECODRS_PASS_REPLAY=1 decodrs-server -m Gliese-Qwen3.5-27B-Abliterated-Caption.Q5_K_M.gguf -c 32768 --backend gpu2` |
 
 The DFlash2 drafter and the NVFP4 weights are converted from their Hugging Face repositories first
 (3 s and 2 minutes). The NVFP4 build reuses shard 2 of the UD-IQ4_XS GGUF through a symlink:
@@ -237,6 +238,8 @@ GGUF file. The change is decodrs against the reference at each prompt size.
 | Qwen3.5-27B dense, Q5_K_M (Gliese, 2026-12-21) | 2x RTX 3090, layers split | reference: llama.cpp (`-sm layer`, `-ub 1024`) | 41.0 / 40.7 / 39.9 | | 1113 / 1237 / 1825 | |
 | | RTX 3090 | decodrs (`DECODRS_PASS_REPLAY=1`) | 37.7 / 37.3 / 36.2 | -8% / -8% / -9% | 1101 / 1092 / 1077 | -1% / -12% / -41% |
 | | 2x RTX 3090, layers split, FFN hidden width split for decode | decodrs `--backend gpu2` (`DECODRS_PASS_REPLAY=1`) | 44.2 / 43.7 / 42.0 | +8% / +7% / +5% | 1728 / 1930 / 1870 | +55% / +56% / +3% |
+| | RTX 3090 | decodrs + 0.8B draft model (`-md`, 4 per step) | 73.3 / 59.8 / 55.4 | +79% / +47% / +39% | 1064 / 1053 / 1020 | -4% / -15% / -44% |
+| | 2x RTX 3090 | decodrs `--backend gpu2` + 0.8B draft model (`-md`, 4 per step) | 84.9 / 73.6 / 63.5 | +107% / +81% / +59% | 1637 / 1808 / 1740 | +47% / +46% / -5% |
 | Qwen4-35B-A3B (NVFP4) | RTX 3090 | decodrs + DFlash2 (`RadixArk/Qwen4-35B-A3B-NVFP4`, provisional) | 242.3 / 163.3 / 164.7 | +120% / +50% / +54% | 2038 / 3062 / 2907 | +248% / +11% / -13% |
 
 ![Decode and prefill speed per model, decodrs against its reference server](docs/speeds.svg)
@@ -256,6 +259,11 @@ The Qwen3.5-27B K-quant row (prompts of 958 / 2,941 / 9,085 tokens: the model's 
 a long system prompt) runs the `qwen35` forward pass on the existing Q5_K / Q6_K kernels, one
 request at a time: no MTP drafting and no `-np` above 1 yet. It passes `tests/gliese27_reference.rs`
 (argmax equal on 6 of 6 prompts, 300 of 300 greedy tokens on prose; code diverges at a 0.05 tie).
+The draft-model rows use `Gliese-Qwen3.5-0.8B-Abliterated-Caption.Q8_0.gguf` (same tokenizer and chat
+template): it guesses 4 tokens per step and the 27B checks them in one pass; every token is still sampled
+from the 27B's logits, so the output is the 27B's (`tests/gliese27_draft.rs`). The reference ran without a
+draft model (llama.cpp's `-md` with the same 0.8B was not measured). The 2B drafter accepts no more often
+than the 0.8B and costs more per guess.
 Its reference uses two cards, as does the `--backend gpu2` row, which also splits each FFN's hidden
 width between the cards for decode (see [`docs/dual-3090.md`](docs/dual-3090.md); results then differ
 from one card's at the rounding-noise level and pass the same gates).

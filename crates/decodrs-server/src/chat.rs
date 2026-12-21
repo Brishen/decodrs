@@ -74,7 +74,34 @@ pub(crate) async fn chat_completions<E: Engine + ?Sized + 'static>(
 
     let engine = st.engine.clone();
     let prompt = prepared.prompt.clone();
-    let tokens = match blocking(move || engine.tokenize(&prompt, true)).await {
+    let media = prepared.media.clone();
+    let marker = prepared.media_marker.clone();
+    // the rendered prompt cut at its images: text tokenized, each image
+    // encoded by the engine (its begin / end markers and placeholders)
+    let tokens = match blocking(move || -> Result<Vec<u32>, String> {
+        if media.is_empty() {
+            return Ok(engine.tokenize(&prompt, true));
+        }
+        let pieces: Vec<&str> = prompt.split(marker.as_str()).collect();
+        if pieces.len() != media.len() + 1 {
+            return Err(format!("the chat template placed {} of {} images", pieces.len() - 1, media.len()));
+        }
+        let mut out = Vec::new();
+        for (i, piece) in pieces.iter().enumerate() {
+            out.extend(engine.tokenize(piece, true));
+            if let Some(m) = media.get(i) {
+                out.extend(engine.add_media(m)?);
+            }
+        }
+        Ok(out)
+    })
+    .await
+    {
+        Ok(Ok(t)) => Ok(t),
+        Ok(Err(e)) => return error_response(StatusCode::BAD_REQUEST, &e),
+        Err(r) => Err(r),
+    };
+    let tokens = match tokens {
         Ok(t) => t,
         Err(r) => return r,
     };

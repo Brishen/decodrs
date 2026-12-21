@@ -63,7 +63,7 @@ impl<B: Backend> GpuModel<B> {
             if e.pos + e.tokens.len() > b.lay.n_ctx {
                 return Err(format!("batch: sequence {} would exceed n_ctx {}", e.seq, b.lay.n_ctx));
             }
-            if let Some(bad) = e.tokens.iter().find(|t| **t as usize >= n_vocab) {
+            if let Some(bad) = e.tokens.iter().find(|t| **t as usize >= n_vocab && (b.media.is_none() || crate::media::placeholder(**t).is_none())) {
                 return Err(format!("token id {bad} out of range (n_vocab {n_vocab})"));
             }
             n_rows += e.tokens.len();
@@ -84,6 +84,12 @@ impl<B: Backend> GpuModel<B> {
         let order = dec.into_iter().chain((0..entries.len()).filter(|i| !entries[*i].decode));
         let (mut segs, mut tokens, mut pos) = (Vec::new(), Vec::with_capacity(n_rows), Vec::with_capacity(n_rows));
         let mut row_of = vec![0usize; entries.len()];
+        // images: each row's embedding source, the M-RoPE rows of image tokens
+        // (into the table's spare rows) and every sequence's offset after the pass
+        let (n_rot, rope_ctx) = (self.hp.n_rot, self.rope_ctx);
+        let mut imgs: Vec<Option<(std::sync::Arc<crate::vision::ImageEmbd>, usize)>> = Vec::new();
+        let mut img_cs: Vec<f32> = Vec::new();
+        let mut new_off: Vec<(u32, i64)> = Vec::new();
         for i in order {
             let e = &entries[i];
             let n = e.tokens.len();
@@ -92,13 +98,56 @@ impl<B: Backend> GpuModel<B> {
             row_of[i] = tokens.len();
             segs.push(Seg { r0: tokens.len(), n, p0: e.pos, decode: e.decode, slot: b.seqs[&e.seq].slot, table, pages });
             tokens.extend_from_slice(e.tokens);
-            pos.extend((e.pos..e.pos + n).map(|p| p as u32));
+            let mut off = b.seqs[&e.seq].rope_off;
+            for (j, &t) in e.tokens.iter().enumerate() {
+                let p = (e.pos + j) as i64;
+                match crate::media::placeholder(t).filter(|_| b.media.is_some()) {
+                    None => {
+                        let r = p + off;
+                        if r < 0 || r as usize >= rope_ctx {
+                            return Err(format!("batch: rope position {r} outside the table"));
+                        }
+                        pos.push(r as u32);
+                        imgs.push(None);
+                    }
+                    Some((tag, k)) => {
+                        let img = b.media.as_ref().unwrap().get(tag)?;
+                        if k >= img.n_tokens() || img.n_embd != self.hp.n_embd {
+                            return Err(format!("batch: image token {k} of image {tag} ({} tokens of width {})", img.n_tokens(), img.n_embd));
+                        }
+                        let row = img_cs.len() / n_rot;
+                        if row >= crate::gpu::IMAGE_ROPE_ROWS {
+                            return Err("batch: too many image tokens in one pass".into());
+                        }
+                        let p0 = (p - k as i64 + off) as usize;
+                        for (c, s) in crate::ops::mrope_table(p0, p0 + k / img.nx, p0 + k % img.nx, n_rot, self.hp.rope_freq_base, self.hp.rope_sections) {
+                            img_cs.push(c);
+                            img_cs.push(s);
+                        }
+                        pos.push((rope_ctx + row) as u32);
+                        if k + 1 == img.n_tokens() {
+                            off += img.nx.max(img.ny) as i64 - img.n_tokens() as i64;
+                        }
+                        imgs.push(Some((img, k)));
+                    }
+                }
+            }
+            new_off.push((e.seq, off));
+        }
+        if !img_cs.is_empty() {
+            self.be.upload_f32(self.rope.at_f32(rope_ctx * n_rot), &img_cs).map_err(|e| e.to_string())?;
+        }
+        if imgs.iter().all(|i| i.is_none()) {
+            imgs.clear();
         }
         let want: Vec<usize> = entries.iter().enumerate().filter(|(_, e)| e.logits.is_some()).map(|(i, e)| row_of[i] + e.tokens.len() - 1).collect();
         let mut prof = b.prof.take();
-        let r = self.batch_forward(b, &segs, &groups, &tokens, &pos, &want, &mut prof);
+        let r = self.batch_forward(b, &segs, &groups, &tokens, &imgs, &pos, &want, &mut prof);
         b.prof = prof;
         r.map_err(|e| e.to_string())?;
+        for (seq, off) in new_off {
+            b.seqs.get_mut(&seq).unwrap().rope_off = off;
+        }
         // ---- read back
         let ks: Vec<usize> = entries.iter().filter_map(|e| e.logits).collect();
         let lv: View = b.logits.into();
@@ -126,7 +175,7 @@ impl<B: Backend> GpuModel<B> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn batch_forward(&mut self, b: &Batch, segs: &[Seg], groups: &[(usize, usize, usize)], tokens: &[u32], pos: &[u32], want: &[usize], prof: &mut Option<std::collections::BTreeMap<&'static str, f64>>) -> DevResult<()> {
+    fn batch_forward(&mut self, b: &Batch, segs: &[Seg], groups: &[(usize, usize, usize)], tokens: &[u32], imgs: &[Option<(std::sync::Arc<crate::vision::ImageEmbd>, usize)>], pos: &[u32], want: &[usize], prof: &mut Option<std::collections::BTreeMap<&'static str, f64>>) -> DevResult<()> {
         let GpuModel { be, hp, layers, embd, host_embd, gguf, embd_fold, rope, out_norm, output, .. } = self;
         let n = tokens.len();
         let (e, n_ff, eps) = (hp.n_embd, hp.n_ff, hp.f_norm_rms_eps);
@@ -182,7 +231,25 @@ impl<B: Backend> GpuModel<B> {
             }};
         }
 
-        Self::embed_tokens(be, *embd, host_embd.as_ref(), gguf, e, tokens, x)?;
+        if imgs.is_empty() {
+            Self::embed_tokens(be, *embd, host_embd.as_ref(), gguf, e, tokens, x)?;
+        } else {
+            // image rows take their embeddings; text rows the table's (on the host)
+            let Some(t) = host_embd.as_ref().filter(|_| embd.is_none()) else {
+                return Err(decodrs_gpu::Error::Shape("image input needs the embedding table on the host".into()));
+            };
+            let text: Vec<u32> = tokens.iter().zip(imgs).filter(|(_, i)| i.is_none()).map(|(t, _)| *t).collect();
+            let text_rows = super::draft::host_rows(gguf, t, &text)?;
+            let mut rows = Vec::with_capacity(tokens.len() * e);
+            let mut tr = text_rows.chunks_exact(e);
+            for i in imgs {
+                match i {
+                    None => rows.extend_from_slice(tr.next().expect("one row per text token")),
+                    Some((img, k)) => rows.extend_from_slice(&img.data[k * e..][..e]),
+                }
+            }
+            be.upload_f32(x, &rows)?;
+        }
         if let Some(f) = embd_fold {
             be.hadamard(x, x, n, e, f.block, f.signs, true)?;
         }

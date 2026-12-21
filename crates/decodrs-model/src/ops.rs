@@ -110,6 +110,38 @@ pub fn rope_table(pos: usize, n_rot: usize, freq_base: f32) -> Vec<(f32, f32)> {
         .collect()
 }
 
+/// The interleaved M-RoPE table of one token at position `(t, y, x)`
+/// (ggml `rope_multi`, `GGML_ROPE_TYPE_IMROPE`, Qwen3-VL / qwen35): pair `i`
+/// turns by the `t` angle when `i % 3 == 0`, `y` when `1`, `x` when `2`
+/// (each within `3 * sections[k]`, else the fourth position, 0), the angles
+/// by repeated f32 multiplication as in [`rope_table`]. With `t == y == x`
+/// it is `rope_table(t, ..)`.
+pub fn mrope_table(t: usize, y: usize, x: usize, n_rot: usize, freq_base: f32, sections: [usize; 4]) -> Vec<(f32, f32)> {
+    let theta_scale = freq_base.powf(-2.0 / n_rot as f32);
+    let sect_dims: usize = sections.iter().sum::<usize>().max(1);
+    let (mut tt, mut th, mut tw, mut te) = (t as f32, y as f32, x as f32, 0f32);
+    (0..n_rot / 2)
+        .map(|i| {
+            let sector = i % sect_dims;
+            let theta = if sector % 3 == 1 && sector < 3 * sections[1] {
+                th
+            } else if sector % 3 == 2 && sector < 3 * sections[2] {
+                tw
+            } else if sector % 3 == 0 && sector < 3 * sections[0] {
+                tt
+            } else {
+                te
+            };
+            let cs = (theta.cos(), theta.sin());
+            tt *= theta_scale;
+            th *= theta_scale;
+            tw *= theta_scale;
+            te *= theta_scale;
+            cs
+        })
+        .collect()
+}
+
 /// Rotate one head vector in place. Pair `i` is `(x[i], x[i + n_rot/2])`
 /// ("NeoX" pairing); elements at and beyond `n_rot` are left untouched.
 pub fn rope_inplace(x: &mut [f32], table: &[(f32, f32)]) {

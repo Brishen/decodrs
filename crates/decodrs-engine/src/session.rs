@@ -156,6 +156,11 @@ fn lcp(a: &[u32], b: &[u32]) -> usize {
 }
 
 impl Session {
+    /// [`decodrs_api::Engine::add_media`]: the forward pass encodes the image.
+    pub fn add_media(&mut self, data: &[u8]) -> Result<Vec<u32>, String> {
+        self.fwd.add_media(data)
+    }
+
     pub fn new(mut fwd: Box<dyn Forward>, cfg: CacheConfig, mut boundary: Vec<u32>) -> Self {
         fwd.reset();
         boundary.sort_unstable();
@@ -511,7 +516,10 @@ impl Session {
             ));
         }
         let n_vocab = self.fwd.n_vocab();
-        if let Some(&t) = prompt.iter().find(|&&t| t as usize >= n_vocab) {
+        // ids past the vocabulary stand for image positions of a forward pass
+        // with a vision encoder (it rejects the ones it did not hand out)
+        let media = self.fwd.supports_images();
+        if let Some(&t) = prompt.iter().find(|&&t| t as usize >= n_vocab && !media) {
             return Err(format!(
                 "prompt token id {t} out of range (n_vocab {n_vocab})"
             ));

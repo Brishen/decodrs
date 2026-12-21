@@ -33,20 +33,23 @@ impl<B: Backend> GpuModel<B> {
             }
         }
         let tbl = b.tbl_free.pop().ok_or("batch: too many open sequences")?;
-        b.seqs.insert(seq, Seq { slot, pos, tbl, pages: Vec::new() });
+        let rope_off = from.and_then(|f| b.slot_rope.get(&f).copied()).unwrap_or(0);
+        b.seqs.insert(seq, Seq { slot, pos, rope_off, tbl, pages: Vec::new() });
         Ok(())
     }
 
     /// Close `seq`; its slot keeps its state.
     pub fn batch_seq_close(&mut self, b: &mut Batch, seq: u32) {
         if let Some(s) = b.seqs.remove(&seq) {
+            b.slot_rope.insert(s.slot, s.rope_off);
             b.tbl_free.push(s.tbl);
         }
     }
 
     /// Copy the state of `seq` into slot `dst` (a checkpoint).
     pub fn batch_save_state(&mut self, b: &mut Batch, seq: u32, dst: u32) -> Result<(), String> {
-        let slot = b.seqs.get(&seq).ok_or_else(|| format!("batch: unknown sequence {seq}"))?.slot;
+        let (slot, rope_off) = b.seqs.get(&seq).map(|s| (s.slot, s.rope_off)).ok_or_else(|| format!("batch: unknown sequence {seq}"))?;
+        b.slot_rope.insert(dst, rope_off);
         let (cb, sb) = (self.hp.conv_state_len() * 4, self.hp.gdn_state_len() * 4);
         let (src, dst) = (b.pieces(slot, cb, sb)?, b.pieces(dst, cb, sb)?);
         for ((s, n), (d, _)) in src.iter().zip(&dst) {
@@ -70,6 +73,7 @@ impl<B: Backend> GpuModel<B> {
             }
         }
         for s in slots {
+            b.slot_rope.remove(s);
             if let Some(us) = b.slot_units.remove(s) {
                 b.free.extend(us);
             }

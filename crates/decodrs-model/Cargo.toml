@@ -10,6 +10,7 @@ decodrs-api = { path = "../decodrs-api" }
 decodrs-gguf = { path = "../decodrs-gguf" }
 decodrs-gpu = { path = "../decodrs-gpu" }
 rayon = "1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
 
 [dev-dependencies]
 decodrs-tok = { path = "../decodrs-tok" }

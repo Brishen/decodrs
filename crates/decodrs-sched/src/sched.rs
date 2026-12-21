@@ -252,6 +252,8 @@ pub struct Scheduler {
     pub timing: StepTiming,
     /// `DECODRS_SCHED_TRACE=1`: eviction and admission log.
     trace: crate::evict_trace::EvictTrace,
+    /// prompts may hold image placeholders ([`BatchForward::takes_images`])
+    images: bool,
 }
 
 impl Scheduler {
@@ -269,7 +271,7 @@ impl Scheduler {
         let mut cfg = cfg;
         cfg.boundary.sort_unstable();
         cfg.boundary.dedup();
-        Self { caps, cfg, lim, max_live, is_eog, clock, alloc, tree: PrefixTree::new(), reqs: BTreeMap::new(), next_req: 1, next_seq: 1, tick: 0, skipped_unreported: 0, stats: SchedStats::default(), timing: StepTiming::default(), trace: crate::evict_trace::EvictTrace::from_env() }
+        Self { caps, cfg, lim, max_live, is_eog, clock, alloc, tree: PrefixTree::new(), reqs: BTreeMap::new(), next_req: 1, next_seq: 1, tick: 0, skipped_unreported: 0, stats: SchedStats::default(), timing: StepTiming::default(), trace: crate::evict_trace::EvictTrace::from_env(), images: false }
     }
 
     pub fn caps(&self) -> &BatchCaps {
@@ -312,6 +314,12 @@ impl Scheduler {
         self.tick
     }
 
+    /// Let prompts hold ids past the vocabulary: image placeholders the
+    /// forward pass resolves ([`crate::forward::BatchForward::takes_images`]).
+    pub fn set_images(&mut self, on: bool) {
+        self.images = on;
+    }
+
     /// Queue a request. Invalid prompts are answered at once (`sink.done`
     /// with the error, which is also returned).
     pub fn submit(&mut self, prompt: Vec<u32>, params: GenParams, mut sink: Box<dyn TokenSink>) -> Result<u64, String> {
@@ -320,7 +328,7 @@ impl Scheduler {
         } else if prompt.len() > self.caps.n_ctx {
             Some(format!("prompt ({} tokens) exceeds the context size ({} tokens)", prompt.len(), self.caps.n_ctx))
         } else {
-            prompt.iter().find(|&&t| t as usize >= self.caps.n_vocab).map(|t| format!("prompt token id {t} out of range (n_vocab {})", self.caps.n_vocab))
+            prompt.iter().find(|&&t| t as usize >= self.caps.n_vocab && !(self.images && t & 0x8000_0000 != 0)).map(|t| format!("prompt token id {t} out of range (n_vocab {})", self.caps.n_vocab))
         };
         if let Some(e) = err {
             sink.done(Err(e.clone()));

@@ -198,6 +198,17 @@ struct Args {
     /// The output is the model's own either way.
     #[arg(long)]
     model_draft: Option<String>,
+    /// The model's vision projector (`mmproj` GGUF; qwen35 with a
+    /// qwen3vl_merger projector, one slot): chat messages may then carry
+    /// images (`image_url` parts with data: URIs).
+    #[arg(long)]
+    mmproj: Option<String>,
+    /// Most tokens per image (default 2116 = 46 x 46, llama.cpp's default)
+    #[arg(long)]
+    image_max_tokens: Option<usize>,
+    /// Fewest tokens per image (default 8)
+    #[arg(long)]
+    image_min_tokens: Option<usize>,
 }
 
 /// Whether to draft, from `--spec-type` / `--spec-draft-n-max` / `--no-draft`
@@ -274,7 +285,49 @@ fn normalize_args(args: impl IntoIterator<Item = String>) -> Vec<String> {
 // To target another GPU, construct `GpuModel` with a different `decodrs_gpu::Backend`.
 // Everything else (tokenizer, prompt cache, sampler) is backend-independent.
 // ============================================================================
-fn gpu_forward<B>(path: &str, n_ctx: usize, draft: bool, wide: bool, open: impl Fn() -> decodrs_gpu::Result<B>) -> Result<Box<dyn Forward>, String>
+/// `f` with the vision projector of `--mmproj` (if given).
+fn with_media<F: decodrs_model::media::ImageEval + 'static>(f: F, model_path: &str, args: &Args) -> Result<Box<dyn Forward>, String> {
+    match image_store(model_path, args)? {
+        Some(store) => Ok(Box::new(decodrs_model::MediaForward::new(f, store))),
+        None => Ok(Box::new(f)),
+    }
+}
+
+/// The vision projector of `--mmproj` on the first GPU (`None` without the
+/// flag), as an image store the forward passes and the request threads share.
+fn image_store(model_path: &str, args: &Args) -> Result<Option<decodrs_model::media::ImageStore>, String> {
+    let Some(mm) = args.mmproj.as_deref() else { return Ok(None) };
+    use decodrs_gpu::nv::{NvBackend, NvOptions};
+    let dev = if args.backend == "gpu2" { decodrs_gpu::nv2::Nv2Options::default().devices[0] } else { NvOptions::default().device };
+    let be = NvBackend::with_options(NvOptions { device: dev, ..NvOptions::default() }).map_err(|e| e.to_string())?;
+    let mut vision = decodrs_model::vision::VisionModel::load(mm, be).map_err(|e| format!("mmproj {mm}: {e}"))?;
+    if let Some(n) = args.image_max_tokens {
+        vision.hparams_mut().max_tokens = n.min(decodrs_model::media::MAX_IMAGE_TOKENS);
+    }
+    if let Some(n) = args.image_min_tokens {
+        vision.hparams_mut().min_tokens = n;
+    }
+    let g = decodrs_gguf::GgufFile::open(std::path::Path::new(model_path)).map_err(|e| e.to_string())?;
+    let hp = vision.hparams();
+    if hp.proj_dim != decodrs_model::Hparams::from_gguf(&g).map_err(|e| e.to_string())?.n_embd {
+        return Err(format!("mmproj {mm}: projects to width {}, which is not the model's", hp.proj_dim));
+    }
+    let (tok, _) = decodrs_engine::tokenizer_from_gguf(&g)?;
+    let one = |s: &str| match tok.encode(s, true).as_slice() {
+        [id] => Ok(*id),
+        _ => Err(format!("the model's vocabulary has no single token {s}")),
+    };
+    let toks = decodrs_model::MediaTokens { begin: one("<|vision_start|>")?, end: one("<|vision_end|>")?, pad: one("<|image_pad|>")? };
+    eprintln!(
+        "srv    load_model: vision projector {mm}: {} blocks of {}, images of {}..{} tokens ({} px cells)",
+        hp.n_layer, hp.n_embd, hp.min_tokens, hp.max_tokens, hp.cell()
+    );
+    // the requests in flight each hold their images
+    let keep = 2 * args.parallel.max(1) + 8;
+    Ok(Some(decodrs_model::media::ImageStore::new(Box::new(vision), toks, keep)))
+}
+
+fn gpu_forward<B>(path: &str, n_ctx: usize, draft: bool, wide: bool, open: impl Fn() -> decodrs_gpu::Result<B>, args: &Args) -> Result<Box<dyn Forward>, String>
 where
     B: decodrs_gpu::Backend + Send + 'static,
 {
@@ -298,7 +351,7 @@ where
     } else if draft {
         eprintln!("srv    load_model: the model has no MTP draft head; decoding without drafts");
     }
-    Ok(Box::new(model))
+    with_media(model, path, args)
 }
 
 /// The model with a separate draft model (`--model-draft`): the draft model
@@ -313,10 +366,10 @@ fn pair_forward(path: &str, dpath: &str, args: &Args) -> Result<Box<dyn Forward>
     let f: Box<dyn Forward> = if args.backend == "gpu2" {
         let be = decodrs_gpu::nv2::Nv2Backend::with_options(Default::default()).map_err(|e| e.to_string())?;
         let target = GpuModel::load_with(path, be, opts(args.ctx)).map_err(|e| e.to_string())?;
-        Box::new(DraftPair::new(target, draft, n)?)
+        with_media(DraftPair::new(target, draft, n)?, path, args)?
     } else {
         let target = GpuModel::load_with(path, NvBackend::new().map_err(|e| e.to_string())?, opts(args.ctx)).map_err(|e| e.to_string())?;
-        Box::new(DraftPair::new(target, draft, n)?)
+        with_media(DraftPair::new(target, draft, n)?, path, args)?
     };
     eprintln!("srv    load_model: draft model {dpath}: up to {n} drafted token(s) per step");
     Ok(f)
@@ -330,7 +383,7 @@ fn load_engine(args: &Args) -> Result<Arc<dyn Engine>, String> {
     if sched_q4::is_qwen4(path) {
         let devices: &[i32] = if args.backend == "gpu2" { &[0, 1] } else { &[] };
         let route = if args.route == "affinity" { sched_engine::Route::Affinity } else { sched_engine::Route::Balance };
-        let a = sched_engine::SchedArgs { path, n_ctx: args.ctx, parallel: args.parallel, snapshot_interval: args.snapshot_interval.unwrap_or(sched_q4::SNAPSHOT_INTERVAL), devices, route, mirror: !args.no_mirror, shared_attention: false, mixed_rows: args.mixed_rows };
+        let a = sched_engine::SchedArgs { path, n_ctx: args.ctx, parallel: args.parallel, snapshot_interval: args.snapshot_interval.unwrap_or(sched_q4::SNAPSHOT_INTERVAL), devices, route, mirror: !args.no_mirror, shared_attention: false, mixed_rows: args.mixed_rows, media: None };
         let mtp_n_max = if !args.no_draft && args.spec_type.as_deref() == Some("draft-mtp") {
             let n = args.spec_draft_n_max.as_deref().and_then(|v| v.parse::<usize>().ok()).unwrap_or(2);
             (n > 0).then_some(n)
@@ -344,10 +397,14 @@ fn load_engine(args: &Args) -> Result<Arc<dyn Engine>, String> {
     // Inkling-2 and Qwen3 have no single-request engine: every -np goes through the scheduler
     let inkling = sched_ink::is_inkling(path);
     let qwen3 = sched_q3::is_qwen3(path);
+    if args.mmproj.is_some() && (inkling || qwen3) {
+        eprintln!("srv  llama_server: warning: --mmproj is used with qwen35 models only; image input is refused");
+    }
     if (args.parallel > 1 || inkling || qwen3) && args.backend != "cpu" {
         let devices: &[i32] = if args.backend == "gpu2" { &[0, 1] } else { &[decodrs_gpu::nv::NvOptions::default().device] };
         let route = if args.route == "affinity" { sched_engine::Route::Affinity } else { sched_engine::Route::Balance };
-        let a = sched_engine::SchedArgs { path, n_ctx: args.ctx, parallel: args.parallel, snapshot_interval: args.snapshot_interval.unwrap_or(4096), devices, route, mirror: !args.no_mirror, shared_attention: !args.no_shared_attention, mixed_rows: args.mixed_rows };
+        let media = if inkling || qwen3 { None } else { image_store(path, args)? };
+        let a = sched_engine::SchedArgs { path, n_ctx: args.ctx, parallel: args.parallel, snapshot_interval: args.snapshot_interval.unwrap_or(4096), devices, route, mirror: !args.no_mirror, shared_attention: !args.no_shared_attention, mixed_rows: args.mixed_rows, media };
         // qwen35 on two cards: one replica per card (auto, replica) or one engine over both (split)
         if args.backend == "gpu2" && args.placement == "split" && !inkling && !qwen3 {
             return sched_engine::split(&a);
@@ -356,11 +413,11 @@ fn load_engine(args: &Args) -> Result<Arc<dyn Engine>, String> {
     }
     if qwen3 {
         let devices: &[i32] = &[];
-        return sched_q3::cpu_replica(&sched_engine::SchedArgs { path, n_ctx: args.ctx, parallel: args.parallel, snapshot_interval: args.snapshot_interval.unwrap_or(4096), devices, route: sched_engine::Route::Balance, mirror: false, shared_attention: false, mixed_rows: args.mixed_rows });
+        return sched_q3::cpu_replica(&sched_engine::SchedArgs { path, n_ctx: args.ctx, parallel: args.parallel, snapshot_interval: args.snapshot_interval.unwrap_or(4096), devices, route: sched_engine::Route::Balance, mirror: false, shared_attention: false, mixed_rows: args.mixed_rows, media: None });
     }
     if inkling {
         let devices: &[i32] = &[];
-        return sched_ink::cpu_replica(&sched_engine::SchedArgs { path, n_ctx: args.ctx, parallel: args.parallel, snapshot_interval: args.snapshot_interval.unwrap_or(4096), devices, route: sched_engine::Route::Balance, mirror: false, shared_attention: false, mixed_rows: args.mixed_rows });
+        return sched_ink::cpu_replica(&sched_engine::SchedArgs { path, n_ctx: args.ctx, parallel: args.parallel, snapshot_interval: args.snapshot_interval.unwrap_or(4096), devices, route: sched_engine::Route::Balance, mirror: false, shared_attention: false, mixed_rows: args.mixed_rows, media: None });
     }
     if let Some(dpath) = args.model_draft.as_deref().filter(|_| args.backend != "cpu" && want_draft(args).0) {
         let forward = pair_forward(path, dpath, args)?;
@@ -381,9 +438,9 @@ fn load_engine(args: &Args) -> Result<Arc<dyn Engine>, String> {
             let wide = draft_width(args) > 1 && want_draft(args).0;
             // several drafts per pass need the weights on both cards
             let open = move || Nv2Backend::with_options(Nv2Options { replicate: wide || Nv2Options::default().replicate, ..Default::default() });
-            gpu_forward(path, args.ctx, want_draft(args).0, wide, open)?
+            gpu_forward(path, args.ctx, want_draft(args).0, wide, open, args)?
         }
-        _ => gpu_forward(path, args.ctx, want_draft(args).0, false, decodrs_gpu::nv::NvBackend::new)?,
+        _ => gpu_forward(path, args.ctx, want_draft(args).0, false, decodrs_gpu::nv::NvBackend::new, args)?,
     };
     let cache = CacheConfig {
         max_snapshots: args.snapshots,

@@ -397,7 +397,30 @@ struct Layer {
     /// `ffn_gate ++ ffn_up`
     gate_up: Stack,
     down: Stack,
+    /// with the hidden width split: the second half (`gate_up`, `down`: the first)
+    half: Option<Box<FfnHalf>>,
 }
+
+/// The second part of a feed-forward block whose hidden width is split in
+/// two (block-quantised weights on a backend with two devices): the layer's
+/// `gate_up` / `down` hold the first part ([`FFN_SPLIT_FRAC`] of the width). `glu` / `down` are on the layer's
+/// device, `glu2` / `down2` the same bytes on the other one.
+struct FfnHalf {
+    glu: QMat,
+    down: QMat,
+    glu2: QMat,
+    down2: QMat,
+}
+
+/// Passes of at most this many tokens run the second FFN half on the other
+/// device, concurrently with the first (two hand-offs of `n` activation rows
+/// per layer); longer ones keep the layer on its device, where pipelining
+/// chunks already keeps both devices busy. Same arithmetic either way.
+const FFN_SPLIT_ROWS: usize = 16;
+
+/// Share of the hidden width on the layer's own device
+/// (`DECODRS_FFN_SPLIT` overrides it; rounded to whole 256-column blocks).
+const FFN_SPLIT_FRAC: f64 = 0.56;
 
 impl Layer {
     fn is_ptq(&self) -> bool {
@@ -405,7 +428,7 @@ impl Layer {
             Mixer::Gdn(g) => g.qkvz.is_ptq() && g.out.is_ptq() && g.gates_q.is_none(),
             Mixer::Attn(a) => a.qkv.is_ptq() && a.out.is_ptq(),
         };
-        mixer && self.gate_up.is_ptq() && self.down.is_ptq()
+        mixer && self.gate_up.is_ptq() && self.down.is_ptq() && self.half.is_none()
     }
 }
 
@@ -645,6 +668,59 @@ impl<B: Backend> Loader<'_, B> {
         Ok(Stack { mat: StackW::Q(ms), fold: None })
     }
 
+    /// The feed-forward block with its hidden width split in two halves
+    /// (`gate`/`up` rows, `down` columns), for a backend with two devices:
+    /// `(first half as gate_up, down; the second half)`, the second half also
+    /// loaded on the other device. `None` when the formats do not allow it.
+    fn ffn_split(&mut self, il: usize, gate: &str, up: &str, down: &str, e: usize, n_ff: usize) -> Result<Option<(Stack, Stack, Box<FfnHalf>)>, ModelError> {
+        let (tg, tu, td) = (tensor(self.g, gate)?, tensor(self.g, up)?, tensor(self.g, down)?);
+        let (Some(fmt), Some(dfmt)) = (QFmt::from_ggml(tg.ggml_type), QFmt::from_ggml(td.ggml_type)) else { return Ok(None) };
+        // the layer's device takes the larger part: the other one starts
+        // after a hand-off and ends with another
+        let unit = dfmt.col_multiple().max(256);
+        let frac = std::env::var("DECODRS_FFN_SPLIT").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(FFN_SPLIT_FRAC);
+        if frac <= 0.0 {
+            return Ok(None);
+        }
+        let h = ((n_ff as f64 * frac / unit as f64).round() as usize * unit).clamp(unit, n_ff.saturating_sub(unit));
+        let hb = n_ff - h;
+        let ok = tu.ggml_type == tg.ggml_type
+            && tg.dims == [e as u64, n_ff as u64]
+            && tu.dims == [e as u64, n_ff as u64]
+            && td.dims == [n_ff as u64, e as u64]
+            && n_ff.is_multiple_of(unit)
+            && n_ff > unit
+            && e.is_multiple_of(fmt.col_multiple())
+            && self.fold_of(gate, e)?.is_none()
+            && self.fold_of(down, n_ff)?.is_none();
+        if !ok {
+            return Ok(None);
+        }
+        let (bg, bu, bd) = (self.g.tensor_bytes(tg), self.g.tensor_bytes(tu), self.g.tensor_bytes(td));
+        let grow = fmt.mat_bytes(1, e, 1);
+        let drow = dfmt.mat_bytes(1, n_ff, 1);
+        // columns [c0, c0 + w) of every down row
+        let down_cols = |c0: usize, w: usize| -> Vec<u8> {
+            let (skip, len) = (dfmt.mat_bytes(1, c0, 1), dfmt.mat_bytes(1, w, 1));
+            bd.chunks_exact(drow).flat_map(|r| r[skip..skip + len].iter().copied()).collect()
+        };
+        let (da, db) = (down_cols(0, h), down_cols(h, hb));
+        let (ga, gb) = (&bg[..h * grow], &bg[h * grow..]);
+        let (ua, ub) = (&bu[..h * grow], &bu[h * grow..]);
+        let be = &mut *self.be;
+        let glu_a = be.load_qmat_glu(fmt, ga, ua, h, e, 1).map_err(dev)?;
+        let down_a = be.load_qmat(dfmt, &da, e, h, 1, None).map_err(dev)?;
+        let glu = be.load_qmat_glu(fmt, gb, ub, hb, e, 1).map_err(dev)?;
+        let down_b = be.load_qmat(dfmt, &db, e, hb, 1, None).map_err(dev)?;
+        be.place_other().map_err(dev)?;
+        let glu2 = be.load_qmat_glu(fmt, gb, ub, hb, e, 1).map_err(dev)?;
+        let down2 = be.load_qmat(dfmt, &db, e, hb, 1, None).map_err(dev)?;
+        be.place_hint(il, self.hp.n_layer + 1).map_err(dev)?;
+        self.weights += (tg.nbytes + tu.nbytes + td.nbytes) as usize + gb.len() + ub.len() + db.len();
+        let half = Box::new(FfnHalf { glu, down: down_b, glu2, down2 });
+        Ok(Some((Stack { mat: StackW::Glu(glu_a), fold: None }, Stack { mat: StackW::Q(vec![down_a]), fold: None }, half)))
+    }
+
     /// `ffn_gate` and `ffn_up` as one GLU matrix when both have the same
     /// block-quantised format, else as [`Loader::stack`] does.
     fn gate_up(&mut self, gate: String, up: String, n_in: usize, n_ff: usize) -> Result<Stack, ModelError> {
@@ -864,6 +940,8 @@ impl<B: Backend> GpuModel<B> {
             .map(|t| t.nbytes as usize)
             .sum();
         let matrices = matrices + if mtp_il.is_some() { draft::mtp_matrix_bytes(&g, &hp) + (64 << 10) } else { 0 };
+        // a split feed-forward block also has its second half on the other device
+        let matrices = if ld.be.devices() > 1 { matrices + matrices / 4 } else { matrices };
         ld.be.reserve_weights(matrices).ok(); // only a hint: without it each matrix is its own allocation
         let mut layers = Vec::with_capacity(hp.n_layer);
         let (mut ig, mut ia) = (0usize, 0usize);
@@ -913,13 +991,12 @@ impl<B: Backend> GpuModel<B> {
                     v_cache: kv.at(base + opts.n_ctx * kv_row),
                 }))
             };
-            layers.push(Layer {
-                attn_norm: pv(sm.attn_norm),
-                post_norm: pv(sm.post_norm),
-                mixer,
-                gate_up: ld.gate_up(n("ffn_gate"), n("ffn_up"), e, n_ff)?,
-                down: ld.stack(&[n("ffn_down")], n_ff, &[e])?,
-            });
+            let split = if ld.be.devices() > 1 { ld.ffn_split(il, &n("ffn_gate"), &n("ffn_up"), &n("ffn_down"), e, n_ff)? } else { None };
+            let (gate_up, down, half) = match split {
+                Some((gu, dn, half)) => (gu, dn, Some(half)),
+                None => (ld.gate_up(n("ffn_gate"), n("ffn_up"), e, n_ff)?, ld.stack(&[n("ffn_down")], n_ff, &[e])?, None),
+            };
+            layers.push(Layer { attn_norm: pv(sm.attn_norm), post_norm: pv(sm.post_norm), mixer, gate_up, down, half });
         }
         // llama.cpp ties the head to the embedding table when output.weight
         // is absent; that table is latent here, so refuse rather than guess.
@@ -1253,6 +1330,23 @@ impl<B: Backend> GpuModel<B> {
             // ---- feed-forward: down(silu(gate(h)) * up(h))
             let xin = r.norm_fold(s.x, s.h, s.xh, false, e, layer.post_norm, eps, layer.gate_up.fold)?;
             r.emit(l, "attn_post_norm", s.h, e)?;
+            if let (Some(hf), StackW::Glu(wa), StackW::Q(da)) = (&layer.half, &layer.gate_up.mat, &layer.down.mat) {
+                // hidden width in two halves: x = (W_a act_a + x) + W_b act_b,
+                // the second half on the other device for short passes
+                let (act_a, act_b, t_b) = (s.up, s.gate, s.xh);
+                let (glu_b, down_b) = if n <= FFN_SPLIT_ROWS { (&hf.glu2, &hf.down2) } else { (&hf.glu, &hf.down) };
+                // the other device's half first: it starts once xin is there
+                r.be.linear_q_glu(glu_b, xin, act_b, n)?;
+                r.be.linear_q(down_b, act_b, t_b, n)?;
+                r.be.linear_q_glu(wa, xin, act_a, n)?;
+                r.be.linear_q(&da[0], act_a, s.t, n)?;
+                r.tick("linear ffn (two halves)")?;
+                r.be.add(s.t, s.x, s.x, n * e)?;
+                r.be.add(s.x, t_b, s.x, n * e)?;
+                r.tick("add")?;
+                r.emit(l, "l_out", s.x, e)?;
+                continue;
+            }
             if let StackW::Glu(w) = &layer.gate_up.mat {
                 // silu(gate) * up straight out of the product
                 r.be.linear_q_glu(w, xin, s.up, n)?;

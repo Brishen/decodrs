@@ -111,6 +111,15 @@ impl Backend for Nv2Backend {
         Ok(())
     }
 
+    fn devices(&self) -> usize {
+        2
+    }
+
+    fn place_other(&mut self) -> Result<()> {
+        self.place ^= 1;
+        Ok(())
+    }
+
     fn replicas(&self) -> usize {
         1 + self.opts.replicate as usize
     }

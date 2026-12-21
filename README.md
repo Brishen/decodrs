@@ -95,7 +95,8 @@ once, and `--backend gpu2` uses two cards. Add `--port 8080` (the default) or an
 | Ternary Bonsai 2 27B, a replica per card | 2x 3090 | `decodrs-server -m Ternary-Bonsai-2-27B-PTQ1_0-mtp.gguf --backend gpu2 -np 8 -c 32768` |
 | Qwen3-0.6B, many short requests | 1x 3090 | `decodrs-server -m qwen3-0.6b-q8_0.gguf -np 64 -c 4096` |
 | Qwen3.5-27B dense, K-quants (e.g. Gliese Q5_K_M), one slot | 1x 3090 | `DECODRS_PASS_REPLAY=1 decodrs-server -m Gliese-Qwen3.5-27B-Abliterated-Caption.Q5_K_M.gguf -c 32768` |
-| Qwen3.5-27B dense, K-quants, layers and FFNs split (fastest) | 2x 3090 | `DECODRS_PASS_REPLAY=1 decodrs-server -m Gliese-Qwen3.5-27B-Abliterated-Caption.Q5_K_M.gguf -c 32768 --backend gpu2` |
+| Qwen3.5-27B dense, K-quants, 16 requests at once (most throughput) | 2x 3090 | `DECODRS_PASS_REPLAY=1 decodrs-server -m Gliese-Qwen3.5-27B-Abliterated-Caption.Q5_K_M.gguf -c 8192 -np 16 --backend gpu2 --placement replica` |
+| Qwen3.5-27B dense, K-quants, layers and FFNs split (fastest single request) | 2x 3090 | `DECODRS_PASS_REPLAY=1 decodrs-server -m Gliese-Qwen3.5-27B-Abliterated-Caption.Q5_K_M.gguf -c 32768 --backend gpu2` |
 
 The DFlash2 drafter and the NVFP4 weights are converted from their Hugging Face repositories first
 (3 s and 2 minutes). The NVFP4 build reuses shard 2 of the UD-IQ4_XS GGUF through a symlink:
@@ -258,6 +259,21 @@ request at a time: no MTP drafting and no `-np` above 1 yet. It passes `tests/gl
 Its reference uses two cards, as does the `--backend gpu2` row, which also splits each FFN's hidden
 width between the cards for decode (see [`docs/dual-3090.md`](docs/dual-3090.md); results then differ
 from one card's at the rounding-noise level and pass the same gates).
+
+### Several requests at once (Qwen3.5-27B Q5_K_M, 2026-12-21)
+
+Aggregate tok/s (and each request's own decode tok/s) with 1 / 4 / 8 / 16 requests in flight, prompts of
+256-512 tokens, 128 generated each (`bench/throughput.py`, `-c 8192 -np 16`, `DECODRS_PASS_REPLAY=1`):
+
+| Setup | Aggregate tok/s | Per request |
+|---|---|---|
+| 1x RTX 3090 | 34 / 109 / 149 / 180 | 38.0 / 32.4 / 20.8 / 12.7 |
+| 2x RTX 3090, `--backend gpu2 --placement split` (one engine, layers and FFNs split) | 39 / 121 / 184 / 214 | 44.6 / 36.1 / 30.2 / 15.9 |
+| 2x RTX 3090, `--backend gpu2 --placement replica` (a full copy per card) | 34 / 123 / 208 / 276 | 38.0 / 34.1 / 29.0 / 19.2 |
+
+The split engine is fastest for one request; a replica per card serves the most at once (each card keeps
+~4.3 GB of sequence pool: 272 pages of 256 positions). The split engine's pool is mirrored on both cards,
+so it peaks within ~1.2 GB of the 24 GB (`DECODRS_SPLIT_KEEP_MIB`, default 2048, is what it leaves free).
 
 ### Many short requests (Qwen3-0.6B)
 

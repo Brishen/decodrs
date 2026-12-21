@@ -71,7 +71,7 @@ impl Nv2Backend {
     }
 
     /// The buffer on device `d`, allocated (zeroed) on first use.
-    fn inner(&mut self, b: Buf, d: usize) -> Result<Buf> {
+    pub(crate) fn inner(&mut self, b: Buf, d: usize) -> Result<Buf> {
         let e = self.entry(b)?;
         if let Some(i) = e.inner[d] {
             return Ok(i);

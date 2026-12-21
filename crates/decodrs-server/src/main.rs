@@ -96,7 +96,8 @@ struct Args {
     #[arg(long)]
     snapshot_interval: Option<usize>,
     /// qwen4exp models: one replica per card, one model over two cards, or
-    /// by fit (auto | replica | split).
+    /// by fit (auto | replica | split). qwen35 with `-np > 1` on gpu2: one
+    /// replica per card (auto, replica) or one engine over both (split).
     #[arg(long, default_value = "auto")]
     placement: String,
     /// Tokens per forward call during prompt processing (default 512; 4096
@@ -309,7 +310,12 @@ fn load_engine(args: &Args) -> Result<Arc<dyn Engine>, String> {
     if (args.parallel > 1 || inkling || qwen3) && args.backend != "cpu" {
         let devices: &[i32] = if args.backend == "gpu2" { &[0, 1] } else { &[decodrs_gpu::nv::NvOptions::default().device] };
         let route = if args.route == "affinity" { sched_engine::Route::Affinity } else { sched_engine::Route::Balance };
-        return sched_engine::load(&sched_engine::SchedArgs { path, n_ctx: args.ctx, parallel: args.parallel, snapshot_interval: args.snapshot_interval.unwrap_or(4096), devices, route, mirror: !args.no_mirror, shared_attention: !args.no_shared_attention, mixed_rows: args.mixed_rows });
+        let a = sched_engine::SchedArgs { path, n_ctx: args.ctx, parallel: args.parallel, snapshot_interval: args.snapshot_interval.unwrap_or(4096), devices, route, mirror: !args.no_mirror, shared_attention: !args.no_shared_attention, mixed_rows: args.mixed_rows };
+        // qwen35 on two cards: one replica per card (auto, replica) or one engine over both (split)
+        if args.backend == "gpu2" && args.placement == "split" && !inkling && !qwen3 {
+            return sched_engine::split(&a);
+        }
+        return sched_engine::load(&a);
     }
     if qwen3 {
         let devices: &[i32] = &[];

@@ -418,6 +418,27 @@ struct FfnHalf {
 /// chunks already keeps both devices busy. Same arithmetic either way.
 const FFN_SPLIT_ROWS: usize = 16;
 
+/// [`FFN_SPLIT_ROWS`], or `DECODRS_FFN_SPLIT_ROWS`.
+fn ffn_split_rows() -> usize {
+    static R: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *R.get_or_init(|| std::env::var("DECODRS_FFN_SPLIT_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(FFN_SPLIT_ROWS))
+}
+
+/// `x += W_a act_a + W_b act_b` of a feed-forward block in two parts
+/// ([`FfnHalf`]), as `x = (t_a + x) + t_b`; `act` / `t` are scratch
+/// (`[n][n_ff]`, `[n][e]` each).
+#[allow(clippy::too_many_arguments)]
+fn ffn_parts<B: Backend + ?Sized>(be: &mut B, hf: &FfnHalf, glu_a: &QMat, down_a: &QMat, xin: View, x: View, act: [View; 2], t: [View; 2], n: usize, e: usize) -> DevResult<()> {
+    let (glu_b, down_b) = if n <= ffn_split_rows() { (&hf.glu2, &hf.down2) } else { (&hf.glu, &hf.down) };
+    // the other device's part first: it starts once xin is there
+    be.linear_q_glu(glu_b, xin, act[1], n)?;
+    be.linear_q(down_b, act[1], t[1], n)?;
+    be.linear_q_glu(glu_a, xin, act[0], n)?;
+    be.linear_q(down_a, act[0], t[0], n)?;
+    be.add(t[0], x, x, n * e)?;
+    be.add(x, t[1], x, n * e)
+}
+
 /// Share of the hidden width on the layer's own device
 /// (`DECODRS_FFN_SPLIT` overrides it; rounded to whole 256-column blocks).
 const FFN_SPLIT_FRAC: f64 = 0.56;
@@ -1333,17 +1354,8 @@ impl<B: Backend> GpuModel<B> {
             if let (Some(hf), StackW::Glu(wa), StackW::Q(da)) = (&layer.half, &layer.gate_up.mat, &layer.down.mat) {
                 // hidden width in two halves: x = (W_a act_a + x) + W_b act_b,
                 // the second half on the other device for short passes
-                let (act_a, act_b, t_b) = (s.up, s.gate, s.xh);
-                let (glu_b, down_b) = if n <= FFN_SPLIT_ROWS { (&hf.glu2, &hf.down2) } else { (&hf.glu, &hf.down) };
-                // the other device's half first: it starts once xin is there
-                r.be.linear_q_glu(glu_b, xin, act_b, n)?;
-                r.be.linear_q(down_b, act_b, t_b, n)?;
-                r.be.linear_q_glu(wa, xin, act_a, n)?;
-                r.be.linear_q(&da[0], act_a, s.t, n)?;
-                r.tick("linear ffn (two halves)")?;
-                r.be.add(s.t, s.x, s.x, n * e)?;
-                r.be.add(s.x, t_b, s.x, n * e)?;
-                r.tick("add")?;
+                ffn_parts(r.be, hf, wa, &da[0], xin, s.x, [s.up, s.gate], [s.t, s.xh], n, e)?;
+                r.tick("linear ffn (two parts)")?;
                 r.emit(l, "l_out", s.x, e)?;
                 continue;
             }

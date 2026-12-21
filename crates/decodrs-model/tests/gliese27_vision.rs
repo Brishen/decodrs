@@ -146,3 +146,157 @@ fn image_prompts_vs_llama_server() {
         eprintln!("{name}: {same}/{} greedy tokens equal", gen.len());
     }
 }
+
+/// The scheduler's side of a batch: pages handed out in order.
+struct Host {
+    next_page: u32,
+    pages: std::collections::HashMap<u32, Vec<u32>>,
+    pos: std::collections::HashMap<u32, usize>,
+}
+
+impl Host {
+    fn pass(&mut self, m: &mut decodrs_model::GpuModel<NvBackend>, b: &mut decodrs_model::Batch, rows: &[(u32, Vec<u32>, bool)]) -> Vec<Vec<f32>> {
+        const PR: usize = 256;
+        for (seq, t, _) in rows {
+            let need = (self.pos[seq] + t.len()).div_ceil(PR);
+            let pg = self.pages.get_mut(seq).unwrap();
+            while pg.len() < need {
+                self.next_page += 1;
+                pg.push(self.next_page);
+            }
+        }
+        let entries: Vec<decodrs_model::BatchEntry> = rows.iter().map(|(seq, t, d)| decodrs_model::BatchEntry { seq: *seq, pos: self.pos[seq], tokens: t, pages: &self.pages[seq], decode: *d, logits: Some(0) }).collect();
+        let out = m.batch_eval(b, &entries).unwrap();
+        for (seq, t, _) in rows {
+            *self.pos.get_mut(seq).unwrap() += t.len();
+        }
+        out.into_iter().map(|l| match l.unwrap() { decodrs_api::Logits::Dense(v) => v, _ => unreachable!() }).collect()
+    }
+}
+
+/// The multi-sequence pass (`-np > 1`) with images: two image prompts and a
+/// text prompt prefilled side by side in passes of 128 rows (so the larger
+/// image is cut across passes), each against the llama-server top-20; then
+/// the two captions decoded side by side, one row each per pass (greedy,
+/// as in `image_prompts_vs_llama_server`); and a fork from a checkpoint
+/// taken after an image prompt continues as the original.
+#[test]
+fn batch_with_images() {
+    use decodrs_model::media::ImageStore;
+    use decodrs_model::{BatchOptions, GpuModel, GpuOptions, MediaTokens};
+    use std::collections::HashMap;
+    let Some(path) = std::env::var("DECODRS_GLIESE27").ok() else { return };
+    let g = decodrs_gguf::GgufFile::open(std::path::Path::new(&path)).unwrap();
+    let tok = decodrs_tok::Tokenizer::new(common::vocab_from_gguf(&g)).unwrap();
+    drop(g);
+    let by_bytes: HashMap<Vec<u8>, u32> = (0..tok.n_vocab() as u32).map(|i| (tok.token_bytes(i).to_vec(), i)).collect();
+    let one = |s: &str| tok.encode(s, true)[0];
+    let toks = MediaTokens { begin: one("<|vision_start|>"), end: one("<|vision_end|>"), pad: one("<|image_pad|>") };
+    let store = ImageStore::new(Box::new(VisionModel::load(mmproj().unwrap(), NvBackend::new().unwrap()).unwrap()), toks, 16);
+    let mut m = GpuModel::load_with(&path, NvBackend::new().unwrap(), GpuOptions { mtp: false, rope_ctx: 4096, ..GpuOptions::new(16) }).unwrap();
+    const PR: usize = 256;
+    let o = BatchOptions { n_ctx: 4096, page_rows: PR, max_rows: 256, max_seqs: 8, budget_bytes: 0, shared_attention: false };
+    let probe = m.batch_new(BatchOptions { budget_bytes: 1 << 30, ..o.clone() }).unwrap();
+    let lay = probe.layout();
+    m.batch_free(probe);
+    let mut b = m.batch_new(BatchOptions { budget_bytes: 8 * (lay.state_bytes + 4 * lay.page_bytes), ..o }).unwrap();
+    b.set_media(Some(store.clone()));
+
+    let fx_all: serde_json::Value = serde_json::from_slice(&fixture("reference.json")).unwrap();
+    let cases = ["img_768x512.png", "img_448x640.png"];
+    // prompts: text around store.add(image) (which brings its begin / end markers)
+    let mut prompts: Vec<Vec<u32>> = cases.iter().map(|name| {
+        let r = fx_all["cases"][name]["prompt_rendered"].as_str().unwrap();
+        let a = r.find("<__media_").unwrap();
+        let z = a + r[a..].find("__>").unwrap() + 3;
+        let mut p = tok.encode(&r[..a], true);
+        p.extend(store.add(&fixture(name)).unwrap());
+        p.extend(tok.encode(&r[z..], true));
+        assert_eq!(p.len(), fx_all["cases"][name]["prompt_tokens"].as_u64().unwrap() as usize, "{name}");
+        p
+    }).collect();
+    let text_fx: serde_json::Value = serde_json::from_str(include_str!("fixtures/gliese27/next_token_top20.json")).unwrap();
+    prompts.push(fx::ids(&text_fx["cases"]["p100_prose"]["prompt_ids"]));
+
+    let mut h = Host { next_page: 0, pages: HashMap::new(), pos: HashMap::new() };
+    for s in 0..prompts.len() as u32 {
+        m.batch_seq_open(&mut b, s, 100 + s, None, 0).unwrap();
+        h.pages.insert(s, Vec::new());
+        h.pos.insert(s, 0);
+    }
+    // prefill side by side, 128 rows a pass (two sequences' chunks of 64)
+    let mut done = vec![0usize; prompts.len()];
+    let mut last: Vec<Vec<f32>> = vec![Vec::new(); 10];
+    while done.iter().zip(&prompts).any(|(d, p)| d < &p.len()) {
+        let rows: Vec<(u32, Vec<u32>, bool)> = (0..prompts.len()).filter(|i| done[*i] < prompts[*i].len()).take(2).map(|i| {
+            let c = (prompts[i].len() - done[i]).min(64);
+            (i as u32, prompts[i][done[i]..done[i] + c].to_vec(), false)
+        }).collect();
+        let out = h.pass(&mut m, &mut b, &rows);
+        for ((seq, t, _), l) in rows.iter().zip(out) {
+            done[*seq as usize] += t.len();
+            last[*seq as usize] = l;
+        }
+    }
+    for (i, name) in cases.iter().enumerate() {
+        let top: Vec<(u32, f64)> = fx_all["cases"][name]["top20"].as_array().unwrap().iter().map(|t| {
+            let bytes: Vec<u8> = t[2].as_array().unwrap().iter().map(|b| b.as_u64().unwrap() as u8).collect();
+            (by_bytes[&bytes], t[1].as_f64().unwrap())
+        }).collect();
+        fx::check_top(&format!("batch {name}"), &last[i], &top, IMG_SCALE);
+    }
+    fx::check_top("batch p100_prose (beside the images)", &last[2], &fx::top_of(&text_fx["cases"]["p100_prose"]["top20"]), 2.0);
+
+    // a checkpoint of sequence 0 after its prompt, forked into sequence 9
+    m.batch_save_state(&mut b, 0, 200).unwrap();
+    m.batch_seq_open(&mut b, 9, 209, Some(200), h.pos[&0]).unwrap();
+    let p0 = h.pos[&0];
+    let mut fork_pages = h.pages[&0][..p0.div_ceil(PR)].to_vec();
+    if p0 % PR != 0 {
+        h.next_page += 1;
+        m.batch_copy_page(&mut b, *fork_pages.last().unwrap(), h.next_page).unwrap();
+        *fork_pages.last_mut().unwrap() = h.next_page;
+    }
+    h.pages.insert(9, fork_pages);
+    h.pos.insert(9, p0);
+    last[9] = last[0].clone();
+
+    // greedy side by side; for 8 steps the fork gets sequence 0's tokens
+    let gens: Vec<Vec<u32>> = cases.iter().map(|n| fx_all["cases"][n]["gen"].as_array().unwrap().iter().map(|g| by_bytes[g[0].as_str().unwrap().as_bytes()]).collect()).collect();
+    let mut live = [true, true];
+    let mut same = [0usize, 0];
+    for step in 0..64 {
+        let mut rows = Vec::new();
+        for i in 0..2 {
+            if !live[i] {
+                continue;
+            }
+            let mine = fx::argmax(&last[i]);
+            if mine != gens[i][step] {
+                let t2 = fx_all["cases"][cases[i]]["gen"][step][2].as_array().unwrap().clone();
+                let gap = t2[0][1].as_f64().unwrap() - t2[1][1].as_f64().unwrap();
+                eprintln!("batch {}: diverges at {step} (reference top-2 gap {gap:.4})", cases[i]);
+                assert!(gap < fx::TIE * IMG_SCALE, "batch {}: diverged at {step} where the reference was sure", cases[i]);
+                live[i] = false;
+                continue;
+            }
+            same[i] += 1;
+            rows.push((i as u32, vec![mine], true));
+        }
+        let fork = step < 8 && live[0];
+        if fork {
+            assert_eq!(fx::argmax(&last[9]), fx::argmax(&last[0]), "the fork's continuation differs at step {step}");
+            rows.push((9, vec![fx::argmax(&last[0])], true));
+        }
+        if rows.is_empty() {
+            break;
+        }
+        let out = h.pass(&mut m, &mut b, &rows);
+        for ((seq, _, _), l) in rows.iter().zip(out) {
+            last[*seq as usize] = l;
+        }
+    }
+    for i in 0..2 {
+        eprintln!("batch {}: {}/64 greedy tokens equal (decoded beside the other)", cases[i], same[i]);
+    }
+}

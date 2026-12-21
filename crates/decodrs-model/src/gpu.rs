@@ -572,6 +572,10 @@ pub struct GpuModel<B: Backend> {
 /// up to `MAX_LOGIT_ROWS - 1` drafts).
 pub const MAX_LOGIT_ROWS: usize = 9;
 
+/// Rows past the positions of the RoPE table: the image tokens of one
+/// multi-sequence pass get their M-RoPE rows there.
+pub(crate) const IMAGE_ROPE_ROWS: usize = 4096;
+
 fn tensor<'a>(g: &'a GgufFile, name: &str) -> Result<&'a TensorInfo, ModelError> {
     g.tensor(name).ok_or_else(|| ModelError::MissingTensor(name.into()))
 }
@@ -865,6 +869,8 @@ impl<B: Backend> GpuModel<B> {
                 cs.push(s);
             }
         }
+        // spare rows past the positions: per-pass M-RoPE rows of image tokens
+        cs.resize((rope_ctx + IMAGE_ROPE_ROWS) * hp.n_rot, 0.0);
         let rope = be.alloc_f32(&cs).map_err(dev)?;
         drop(cs);
 

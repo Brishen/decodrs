@@ -12,9 +12,10 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use decodrs_api::{Forward, Logits, SnapshotId};
+use decodrs_gpu::q3::Qwen3Ops;
 use decodrs_gpu::Backend;
 
 use crate::vision::{ImageEmbd, VisionModel};
@@ -25,7 +26,7 @@ const INDEX_BITS: u32 = 12;
 /// Most image tokens of one image (`4096`, a 64 x 64 grid).
 pub const MAX_IMAGE_TOKENS: usize = 1 << INDEX_BITS;
 const MAX_TAGS: u32 = (MEDIA_BIT >> INDEX_BITS) - 1;
-/// Encoded images kept for evaluation (the latest ones).
+/// Encoded images kept for evaluation (the latest ones), at least.
 const KEEP_IMAGES: usize = 16;
 
 /// `(tag, image token)` of a placeholder id.
@@ -65,40 +66,130 @@ pub struct MediaTokens {
     pub pad: u32,
 }
 
-/// A forward pass with a vision encoder.
-pub struct MediaForward<F: ImageEval, V: Backend + decodrs_gpu::q3::Qwen3Ops> {
-    inner: F,
-    vision: VisionModel<V>,
-    toks: MediaTokens,
+/// Something that turns an encoded image into embeddings (a
+/// [`VisionModel`] on some backend).
+pub trait ImageEncoder: Send {
+    fn encode_bytes(&mut self, data: &[u8]) -> Result<ImageEmbd, String>;
+}
+
+impl<B: Backend + Qwen3Ops + Send> ImageEncoder for VisionModel<B> {
+    fn encode_bytes(&mut self, data: &[u8]) -> Result<ImageEmbd, String> {
+        let img = self.prepare(data)?;
+        self.encode(&img)
+    }
+}
+
+struct Registry {
     /// content hash -> tag
     tags: HashMap<u64, u32>,
     images: HashMap<u32, Arc<ImageEmbd>>,
     /// tags by last use, oldest first
     recent: VecDeque<u32>,
     next_tag: u32,
+    keep: usize,
 }
 
-impl<F: ImageEval, V: Backend + decodrs_gpu::q3::Qwen3Ops> MediaForward<F, V> {
-    pub fn new(inner: F, vision: VisionModel<V>, toks: MediaTokens) -> Self {
-        MediaForward { inner, vision, toks, tags: HashMap::new(), images: HashMap::new(), recent: VecDeque::new(), next_tag: 0 }
-    }
-
-    pub fn inner(&self) -> &F {
-        &self.inner
-    }
-
-    pub fn vision(&self) -> &VisionModel<V> {
-        &self.vision
-    }
-
+impl Registry {
     fn touch(&mut self, tag: u32) {
         self.recent.retain(|t| *t != tag);
         self.recent.push_back(tag);
-        while self.recent.len() > KEEP_IMAGES {
+        while self.recent.len() > self.keep {
             if let Some(old) = self.recent.pop_front() {
                 self.images.remove(&old);
             }
         }
+    }
+}
+
+/// The encoder and the images it encoded, shared by whoever takes images
+/// (the request threads, [`Forward::add_media`]) and whoever evaluates them
+/// (the forward pass or the multi-sequence passes). Cheap to clone.
+#[derive(Clone)]
+pub struct ImageStore {
+    encoder: Arc<Mutex<Box<dyn ImageEncoder>>>,
+    reg: Arc<Mutex<Registry>>,
+    toks: MediaTokens,
+}
+
+impl ImageStore {
+    /// `keep`: encoded images held at least (more requests at once need more).
+    pub fn new(encoder: Box<dyn ImageEncoder>, toks: MediaTokens, keep: usize) -> Self {
+        let reg = Registry { tags: HashMap::new(), images: HashMap::new(), recent: VecDeque::new(), next_tag: 0, keep: keep.max(KEEP_IMAGES) };
+        ImageStore { encoder: Arc::new(Mutex::new(encoder)), reg: Arc::new(Mutex::new(reg)), toks }
+    }
+
+    pub fn tokens(&self) -> MediaTokens {
+        self.toks
+    }
+
+    /// [`Forward::add_media`]: encode `data` (unless held) and return
+    /// `begin`, its placeholders, `end`.
+    pub fn add(&self, data: &[u8]) -> Result<Vec<u32>, String> {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        data.hash(&mut h);
+        let key = h.finish();
+        let tag = {
+            let mut r = self.reg.lock().unwrap();
+            let tag = match r.tags.get(&key) {
+                Some(t) => *t,
+                None => {
+                    if r.next_tag >= MAX_TAGS {
+                        return Err("too many distinct images for this server process".into());
+                    }
+                    let t = r.next_tag;
+                    r.next_tag += 1;
+                    r.tags.insert(key, t);
+                    t
+                }
+            };
+            if let Some(img) = r.images.get(&tag).cloned() {
+                r.touch(tag);
+                return Ok(self.ids(tag, img.n_tokens()));
+            }
+            tag
+        };
+        // encode without holding the registry: evaluation may read it meanwhile
+        let embd = self.encoder.lock().unwrap().encode_bytes(data)?;
+        if embd.n_tokens() > MAX_IMAGE_TOKENS {
+            return Err(format!("image of {} tokens (at most {MAX_IMAGE_TOKENS})", embd.n_tokens()));
+        }
+        let n = embd.n_tokens();
+        let mut r = self.reg.lock().unwrap();
+        r.images.insert(tag, Arc::new(embd));
+        r.touch(tag);
+        Ok(self.ids(tag, n))
+    }
+
+    fn ids(&self, tag: u32, n: usize) -> Vec<u32> {
+        let mut ids = Vec::with_capacity(n + 2);
+        ids.push(self.toks.begin);
+        ids.extend((0..n as u32).map(|i| MEDIA_BIT | (tag << INDEX_BITS) | i));
+        ids.push(self.toks.end);
+        ids
+    }
+
+    /// The image of a placeholder's tag, if still held.
+    pub fn get(&self, tag: u32) -> Result<Arc<ImageEmbd>, String> {
+        let mut r = self.reg.lock().unwrap();
+        let img = r.images.get(&tag).cloned().ok_or_else(|| format!("image {tag} of this prompt is no longer held; send it again"))?;
+        r.touch(tag);
+        Ok(img)
+    }
+}
+
+/// A forward pass with a vision encoder.
+pub struct MediaForward<F: ImageEval> {
+    inner: F,
+    store: ImageStore,
+}
+
+impl<F: ImageEval> MediaForward<F> {
+    pub fn new(inner: F, store: ImageStore) -> Self {
+        MediaForward { inner, store }
+    }
+
+    pub fn inner(&self) -> &F {
+        &self.inner
     }
 
     /// Evaluate `tokens`: runs of text through the inner pass, runs of image
@@ -135,9 +226,8 @@ impl<F: ImageEval, V: Backend + decodrs_gpu::q3::Qwen3Ops> MediaForward<F, V> {
                     if last { Some(l) } else { None }
                 }
                 Some((tag, i0)) => {
-                    let img = self.images.get(&tag).cloned().ok_or_else(|| format!("image {tag} of this prompt is no longer held; send it again"))?;
-                    self.touch(tag);
-                    let l = self.inner.eval_image_rows(&img, i0, run, last && k.is_some(), self.toks.pad)?;
+                    let img = self.store.get(tag)?;
+                    let l = self.inner.eval_image_rows(&img, i0, run, last && k.is_some(), self.store.tokens().pad)?;
                     l.map(Logits::Dense)
                 }
             };
@@ -147,7 +237,7 @@ impl<F: ImageEval, V: Backend + decodrs_gpu::q3::Qwen3Ops> MediaForward<F, V> {
     }
 }
 
-impl<F: ImageEval, V: Backend + decodrs_gpu::q3::Qwen3Ops + Send> Forward for MediaForward<F, V> {
+impl<F: ImageEval> Forward for MediaForward<F> {
     fn n_ctx(&self) -> usize {
         self.inner.n_ctx()
     }
@@ -209,36 +299,7 @@ impl<F: ImageEval, V: Backend + decodrs_gpu::q3::Qwen3Ops + Send> Forward for Me
         true
     }
     fn add_media(&mut self, data: &[u8]) -> Result<Vec<u32>, String> {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        data.hash(&mut h);
-        let key = h.finish();
-        let tag = match self.tags.get(&key) {
-            Some(t) => *t,
-            None => {
-                if self.next_tag >= MAX_TAGS {
-                    return Err("too many distinct images for this server process".into());
-                }
-                let t = self.next_tag;
-                self.next_tag += 1;
-                self.tags.insert(key, t);
-                t
-            }
-        };
-        if !self.images.contains_key(&tag) {
-            let img = self.vision.prepare(data)?;
-            let embd = self.vision.encode(&img)?;
-            if embd.n_tokens() > MAX_IMAGE_TOKENS {
-                return Err(format!("image of {} tokens (at most {MAX_IMAGE_TOKENS})", embd.n_tokens()));
-            }
-            self.images.insert(tag, Arc::new(embd));
-        }
-        self.touch(tag);
-        let n = self.images[&tag].n_tokens() as u32;
-        let mut ids = Vec::with_capacity(n as usize + 2);
-        ids.push(self.toks.begin);
-        ids.extend((0..n).map(|i| MEDIA_BIT | (tag << INDEX_BITS) | i));
-        ids.push(self.toks.end);
-        Ok(ids)
+        self.store.add(data)
     }
 }
 

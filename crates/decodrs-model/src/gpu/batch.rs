@@ -79,6 +79,9 @@ pub struct BatchEntry<'a> {
 pub(super) struct Seq {
     pub slot: u32,
     pub pos: usize,
+    /// rope position minus position of the tokens to come (images: see
+    /// [`GpuModel::eval_image`](super::GpuModel::eval_image))
+    pub rope_off: i64,
     /// row of the device page table
     pub tbl: usize,
     /// page ids the table row holds
@@ -108,9 +111,19 @@ pub struct Batch {
     pub(super) shared_attention: bool,
     /// seconds per op of the passes since `set_profiling(true)`
     pub(super) prof: Option<std::collections::BTreeMap<&'static str, f64>>,
+    /// the images placeholders stand for ([`Batch::set_media`])
+    pub(super) media: Option<crate::media::ImageStore>,
+    /// a state slot's `rope_off` (a checkpoint carries it to a fork)
+    pub(super) slot_rope: HashMap<u32, i64>,
 }
 
 impl Batch {
+    /// Take prompts with images: placeholders of `store` stand for image
+    /// embeddings ([`crate::media`]).
+    pub fn set_media(&mut self, store: Option<crate::media::ImageStore>) {
+        self.media = store;
+    }
+
     pub fn layout(&self) -> BatchLayout {
         self.lay
     }
@@ -242,6 +255,8 @@ impl<B: Backend> GpuModel<B> {
             logit_rows,
             shared_attention: o.shared_attention,
             prof: None,
+            media: None,
+            slot_rope: HashMap::new(),
         })
     }
 

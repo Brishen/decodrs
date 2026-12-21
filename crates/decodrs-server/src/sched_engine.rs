@@ -35,6 +35,8 @@ pub struct SchedArgs<'a> {
     pub shared_attention: bool,
     /// rows per pass while some sequence decodes (`SchedConfig::mixed_row_cap`)
     pub mixed_rows: usize,
+    /// the vision projector's image store (`--mmproj`), shared by every card
+    pub media: Option<decodrs_model::media::ImageStore>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,12 +118,15 @@ fn pooled<B: Backend + Send + 'static>(a: &SchedArgs, be: B, label: &str) -> Res
     let max_rows = 256;
     // arena (about 0.4 MiB per row), logits, kernel scratch, and what must stay free
     let keep = 300 * MIB + max_rows * MIB / 2 + 256 * MIB;
+    // the vision encoder's activations (up to ~0.45 GB for the largest image)
+    let keep = keep + if a.media.is_some() { 512 * MIB } else { 0 };
     // two devices: the pool and the pass's buffers are mirrored on each, and
     // each runs its own kernels' scratch (the two-part FFN's on both)
     let keep = keep + if model.backend().devices() > 1 { std::env::var("DECODRS_SPLIT_KEEP_MIB").ok().and_then(|v| v.parse().ok()).unwrap_or(2048) * MIB } else { 0 };
     let budget = free.checked_sub(keep).ok_or("not enough device memory for a sequence pool")?;
     let opts = BatchOptions { n_ctx: a.n_ctx, page_rows: 256, max_rows, max_seqs: a.parallel, budget_bytes: budget, shared_attention: a.shared_attention };
-    let fwd = GpuBatch::new(model, opts)?;
+    let mut fwd = GpuBatch::new(model, opts)?;
+    fwd.set_media(a.media.clone());
     let lay = fwd.batch().layout();
     eprintln!(
         "srv    load_model: {label}: sequence pool {} MiB = {} pages of {} positions ({} MiB each); a live sequence or checkpoint takes {} MiB; {} sequences at once, {} rows per pass",
@@ -135,7 +140,7 @@ fn pooled<B: Backend + Send + 'static>(a: &SchedArgs, be: B, label: &str) -> Res
     );
     let v = vocab(a.path)?;
     let cfg = SchedConfig { mixed_row_cap: a.mixed_rows, max_live: a.parallel, snapshot_interval: a.snapshot_interval, boundary: v.tok.eog_ids().to_vec(), ..SchedConfig::default() };
-    Ok(Arc::new(SchedEngine::new(Box::new(fwd), v, cfg)))
+    Ok(Arc::new(SchedEngine::new(Box::new(fwd), v, cfg).with_media(a.media.clone())))
 }
 
 /// The engine of `-np N`: one scheduler per card.
@@ -253,6 +258,14 @@ impl Engine for Router {
     }
     fn eos_token(&self) -> String {
         self.cards[0].engine.eos_token()
+    }
+    // one image store behind every card: a request's placeholders are
+    // valid wherever it is routed
+    fn supports_images(&self) -> bool {
+        self.cards[0].engine.supports_images()
+    }
+    fn add_media(&self, data: &[u8]) -> Result<Vec<u32>, String> {
+        self.cards[0].engine.add_media(data)
     }
     fn metrics(&self) -> Vec<decodrs_api::EngineMetric> {
         let per_card = |(i, c): (usize, &Card)| c.engine.metrics().into_iter().map(move |m| decodrs_api::EngineMetric { label: Some(("card", i.to_string())), ..m });

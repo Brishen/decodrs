@@ -164,6 +164,12 @@ pub trait BatchForward: Send {
     /// filled last page). `dst` was just handed out.
     fn copy_page(&mut self, src: PageId, dst: PageId, n: usize) -> Result<(), String>;
 
+    /// Prompts may hold image placeholders this pass resolves (ids with the
+    /// top bit set, see `decodrs_model::media`).
+    fn takes_images(&self) -> bool {
+        false
+    }
+
     /// One pass. Returns one [`SeqOut`] per entry, in order.
     fn eval_batch(&mut self, rows: &[SeqRows<'_>]) -> Result<Vec<SeqOut>, String>;
 

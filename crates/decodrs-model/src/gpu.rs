@@ -337,7 +337,10 @@ impl Stack {
             StackW::Ptq(w) => be.linear_ptq1_0_add(w, x, res, y, n),
             StackW::Q(ms) => {
                 be.linear_q(&ms[0], x, t, n)?;
-                be.add(res, t, y, n * ms[0].rows)
+                // product first: a two-device backend adds where its first
+                // input is, so the residual follows the matrix's device
+                // instead of the product crossing back every layer
+                be.add(t, res, y, n * ms[0].rows)
             }
             StackW::Glu(_) => unreachable!("a GLU stack is applied with linear_q_glu"),
         }

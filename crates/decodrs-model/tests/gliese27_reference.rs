@@ -72,10 +72,26 @@ fn gpu(p: &str, n_ctx: usize) -> GpuModel<decodrs_gpu::nv::NvBackend> {
     GpuModel::load(p, be, n_ctx).expect("load")
 }
 
+/// The layers split over two cards (`--backend gpu2`); `None` without two.
+fn gpu2(p: &str, n_ctx: usize) -> Option<GpuModel<decodrs_gpu::nv2::Nv2Backend>> {
+    let be = decodrs_gpu::nv2::Nv2Backend::with_options(Default::default()).ok()?;
+    Some(GpuModel::load(p, be, n_ctx).expect("load"))
+}
+
 #[test]
 fn gpu_next_token() {
     let Some(p) = path() else { return };
-    let mut m = gpu(&p, 4096);
+    next_token_on(gpu(&p, 4096));
+}
+
+#[test]
+fn gpu2_next_token() {
+    let Some(p) = path() else { return };
+    let Some(m) = gpu2(&p, 4096) else { return eprintln!("two devices needed; skipping") };
+    next_token_on(m);
+}
+
+fn next_token_on<B: decodrs_gpu::Backend + Send>(mut m: GpuModel<B>) {
     for name in GPU_CASES {
         let (toks, top) = case(name);
         m.reset();
@@ -98,7 +114,17 @@ fn gpu_next_token() {
 #[test]
 fn gpu_greedy() {
     let Some(p) = path() else { return };
-    let mut m = gpu(&p, 4096);
+    greedy_on(gpu(&p, 4096));
+}
+
+#[test]
+fn gpu2_greedy() {
+    let Some(p) = path() else { return };
+    let Some(m) = gpu2(&p, 4096) else { return eprintln!("two devices needed; skipping") };
+    greedy_on(m);
+}
+
+fn greedy_on<B: decodrs_gpu::Backend + Send>(mut m: GpuModel<B>) {
     for (name, c) in greedy()["cases"].as_object().unwrap() {
         let prompt = fx::ids(&c["prompt_ids"]);
         let want = fx::ids(&c["gen"]);

@@ -10,7 +10,7 @@
 //! ```
 //!
 //! Options: `--n-ctx N` (default 8704), `--chunk N` tokens per prefill pass
-//! (default 256), `--backend nv|cpu` (the scalar CPU backend is only useful
+//! (default 256), `--backend nv|nv2|cpu` (the scalar CPU backend is only useful
 //! for tiny models), `--exact` (NVIDIA: never use the f16 tensor-core
 //! kernel), `--gen N` tokens to generate per benchmark section (default 200).
 //!
@@ -564,6 +564,11 @@ fn main() {
             let i = be.info();
             println!("backend: nv, {} (sm_{}{}, {:.1} GiB)", i.name, i.cc_major, i.cc_minor, i.total_mem as f64 / (1u64 << 30) as f64);
             run(&args, be, &|b: &NvBackend| b.mem_info().ok());
+        }
+        "nv2" => {
+            let be = decodrs_gpu::nv2::Nv2Backend::with_options(Default::default()).expect("two NVIDIA devices");
+            println!("backend: nv2 (two devices, layers split)");
+            run(&args, be, &|b| b.mem_info().ok());
         }
         "cpu" => {
             println!("backend: cpu (scalar oracle; slow)");

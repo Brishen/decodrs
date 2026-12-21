@@ -1,0 +1,124 @@
+//! `qwen35` with K-quant weights: the CPU reference (`CpuModel`, plain f32
+//! on dequantised weights) and the device forward pass (`GpuModel`) against
+//! upstream llama-server's top-20 and greedy continuation on
+//! `Gliese-Qwen3.5-27B-Abliterated-Caption.Q5_K_M.gguf` (Q5_K and Q6_K
+//! matrices, no Hadamard folding). Skipped unless `DECODRS_GLIESE27` points
+//! at that file:
+//!
+//! ```text
+//! DECODRS_GLIESE27=~/models/gliese-qwen3.5-27b/Gliese-Qwen3.5-27B-Abliterated-Caption.Q5_K_M.gguf \
+//!     cargo test --release -p decodrs-model --test gliese27_reference -- --nocapture --test-threads 1
+//! ```
+//!
+//! Fixtures (`fixtures/gliese27/`): `POST /completion` on token ids,
+//! `temperature 0`, `n_probs 20`, `cache_prompt false`, no BOS
+//! (`tokens_evaluated` checked), from llama-server's CUDA backend split over
+//! two RTX 3090s. That backend rounds activations to 8 bits (q8_1) in front
+//! of every quantised mat-vec, so it is itself noisy against exact f32; the
+//! tolerances are the Qwen3 Q8_0 gates' (`common/qwen3_fx.rs`, scale 2).
+
+#[path = "common/qwen3_fx.rs"]
+#[allow(dead_code)]
+mod fx;
+
+use std::sync::OnceLock;
+
+use decodrs_api::Forward;
+use decodrs_model::{CpuModel, GpuModel};
+use serde_json::Value;
+
+const SCALE: f64 = 2.0;
+
+fn path() -> Option<String> {
+    fx::model_path("DECODRS_GLIESE27")
+}
+
+fn next_token() -> &'static Value {
+    static F: OnceLock<Value> = OnceLock::new();
+    F.get_or_init(|| serde_json::from_str(include_str!("fixtures/gliese27/next_token_top20.json")).unwrap())
+}
+
+fn greedy() -> &'static Value {
+    static F: OnceLock<Value> = OnceLock::new();
+    F.get_or_init(|| serde_json::from_str(include_str!("fixtures/gliese27/greedy_300.json")).unwrap())
+}
+
+fn case(name: &str) -> (Vec<u32>, Vec<(u32, f64)>) {
+    let c = &next_token()["cases"][name];
+    assert!(!c.is_null(), "no fixture {name}");
+    (fx::ids(&c["prompt_ids"]), fx::top_of(&c["top20"]))
+}
+
+const CPU_CASES: [&str; 4] = ["p1_one_token", "p10_english", "chat", "p100_code"];
+const GPU_CASES: [&str; 6] = ["p1_one_token", "p10_english", "chat", "p100_prose", "p100_code", "p700_prose"];
+
+/// Slow (minutes per case: every matrix is dequantised on each use).
+#[test]
+fn cpu_next_token() {
+    let Some(p) = path() else { return };
+    let m = CpuModel::load(&p).expect("load");
+    for name in CPU_CASES {
+        let (toks, top) = case(name);
+        let mut st = m.new_state();
+        let t0 = std::time::Instant::now();
+        let logits = m.eval(&mut st, &toks);
+        eprintln!("cpu {name}: {} tokens in {:.1} s", toks.len(), t0.elapsed().as_secs_f64());
+        fx::check_top(name, &logits, &top, SCALE);
+    }
+}
+
+fn gpu(p: &str, n_ctx: usize) -> GpuModel<decodrs_gpu::nv::NvBackend> {
+    let be = decodrs_gpu::nv::NvBackend::new().expect("device");
+    GpuModel::load(p, be, n_ctx).expect("load")
+}
+
+#[test]
+fn gpu_next_token() {
+    let Some(p) = path() else { return };
+    let mut m = gpu(&p, 4096);
+    for name in GPU_CASES {
+        let (toks, top) = case(name);
+        m.reset();
+        let logits = m.eval(&toks).unwrap();
+        fx::check_top(name, &logits, &top, SCALE);
+        // the same prompt one token at a time (the decode path)
+        if toks.len() <= 15 {
+            m.reset();
+            let mut l = Vec::new();
+            for t in &toks {
+                l = m.eval(&[*t]).unwrap();
+            }
+            fx::check_top(&format!("{name} (token by token)"), &l, &top, SCALE);
+        }
+    }
+}
+
+/// Greedy decode of 300 tokens: equal to the reference's, or diverging only
+/// where the reference's top two were within `fx::TIE * SCALE`.
+#[test]
+fn gpu_greedy() {
+    let Some(p) = path() else { return };
+    let mut m = gpu(&p, 4096);
+    for (name, c) in greedy()["cases"].as_object().unwrap() {
+        let prompt = fx::ids(&c["prompt_ids"]);
+        let want = fx::ids(&c["gen"]);
+        let top2 = c["top2"].as_array().unwrap();
+        m.reset();
+        let mut logits = m.eval(&prompt).unwrap();
+        let mut n_same = 0;
+        for (i, &w) in want.iter().enumerate() {
+            let mine = fx::argmax(&logits);
+            if mine != w {
+                let t = &top2[i];
+                let gap = t[0][1].as_f64().unwrap() - t[1][1].as_f64().unwrap();
+                eprintln!("{name}: diverges at {i}: mine {mine}, reference {w} (reference top-2 gap {gap:.4})");
+                assert!(gap < fx::TIE * SCALE, "{name}: diverged at {i} where the reference was sure (gap {gap})");
+                break;
+            }
+            n_same += 1;
+            logits = m.eval(&[w]).unwrap();
+        }
+        eprintln!("{name}: {n_same}/{} greedy tokens equal", want.len());
+        assert!(n_same >= 20, "{name}: only {n_same} tokens before divergence");
+    }
+}

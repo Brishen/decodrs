@@ -182,6 +182,9 @@ impl<B: Backend> GpuModel<B> {
     /// Allocate the pool, the page tables and the arena of multi-sequence
     /// passes, and switch the backend to the serving regime.
     pub fn batch_new(&mut self, o: BatchOptions) -> Result<Batch, String> {
+        if !self.ptq {
+            return Err("the multi-sequence passes are written for PTQ1_0 weights; this model is block-quantised (serve it with -np 1)".into());
+        }
         let hp = &self.hp;
         if !o.page_rows.is_power_of_two() || o.page_rows < 16 || o.max_rows == 0 || o.max_seqs == 0 {
             return Err("batch: page_rows must be a power of two >= 16; max_rows and max_seqs at least 1".into());

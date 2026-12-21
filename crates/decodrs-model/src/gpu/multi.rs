@@ -81,6 +81,9 @@ impl<B: Backend> GpuModel<B> {
     /// Allocate `n_seq` empty sequences of up to `n_ctx` positions each.
     /// With `draft` a pass may carry a second, speculative row per sequence.
     pub fn multi_new(&mut self, n_seq: usize, n_ctx: usize, draft: bool) -> Result<MultiSeq, String> {
+        if !self.ptq {
+            return Err("the multi-sequence passes are written for PTQ1_0 weights; this model is block-quantised (serve it with -np 1)".into());
+        }
         let hp = &self.hp;
         if n_ctx > self.opts.n_ctx {
             return Err(format!("multi_new: n_ctx {} exceeds the model's RoPE table ({})", n_ctx, self.opts.n_ctx));
@@ -234,7 +237,7 @@ impl<B: Backend> GpuModel<B> {
                 Mixer::Gdn(g) => {
                     let (qkv, z, cv, go, rg, al) = (m.a[0], m.a[1], m.a[2], m.a[3], m.a[4], m.a[5]);
                     let xin = norm_fold!(layer.attn_norm, g.qkvz.fold, true);
-                    be.linear_ptq1_0_split(&g.qkvz.w, xin, &[(conv_dim, qkv), (value_dim, z)], n)?;
+                    be.linear_ptq1_0_split(&g.qkvz.w(), xin, &[(conv_dim, qkv), (value_dim, z)], n)?;
                     tick!("linear_ptq1_0_split");
                     // gates: row t holds [alpha | beta] (stacked) or alpha rows then beta rows
                     let (gate_stride, beta_off) = if g.alpha_beta_stacked {
@@ -307,13 +310,13 @@ impl<B: Backend> GpuModel<B> {
                             }
                         }
                     };
-                    be.linear_ptq1_0_add(&g.out.w, xin, m.x, m.x, n)?;
+                    be.linear_ptq1_0_add(&g.out.w(), xin, m.x, m.x, n)?;
                     tick!("linear_ptq1_0_add");
                 }
                 Mixer::Attn(a) => {
                     let (qf, k, qn, ao, kn, v) = (m.a[0], m.a[1], m.a[2], m.a[3], m.a[4], m.a[5]);
                     let xin = norm_fold!(layer.attn_norm, a.qkv.fold, false);
-                    be.linear_ptq1_0_split(&a.qkv.w, xin, &[(2 * attn_w, qf), (kv_w, k), (kv_w, v)], n)?;
+                    be.linear_ptq1_0_split(&a.qkv.w(), xin, &[(2 * attn_w, qf), (kv_w, k), (kv_w, v)], n)?;
                     tick!("linear_ptq1_0_split");
                     be.norm(NormKind::Rms, qf, 2 * hd, qn, n * nh, hd, Some(a.q_norm), eps)?;
                     tick!("norm");
@@ -370,13 +373,13 @@ impl<B: Backend> GpuModel<B> {
                         }
                         None => ao,
                     };
-                    be.linear_ptq1_0_add(&a.out.w, xin, m.x, m.x, n)?;
+                    be.linear_ptq1_0_add(&a.out.w(), xin, m.x, m.x, n)?;
                     tick!("linear_ptq1_0_add");
                 }
             }
             // ---- feed-forward
             let xin = norm_fold!(layer.post_norm, layer.gate_up.fold, false);
-            be.linear_ptq1_0_split(&layer.gate_up.w, xin, &[(n_ff, m.gate), (n_ff, m.up)], n)?;
+            be.linear_ptq1_0_split(&layer.gate_up.w(), xin, &[(n_ff, m.gate), (n_ff, m.up)], n)?;
             tick!("linear_ptq1_0_split");
             let xin = match layer.down.fold {
                 Some(f) => {
@@ -390,12 +393,12 @@ impl<B: Backend> GpuModel<B> {
                     m.up
                 }
             };
-            be.linear_ptq1_0_add(&layer.down.w, xin, m.x, m.x, n)?;
+            be.linear_ptq1_0_add(&layer.down.w(), xin, m.x, m.x, n)?;
             tick!("linear_ptq1_0_add");
         }
         // ---- head: every row's logits
         let xin = norm_fold!(*out_norm, output.fold, false);
-        be.linear_ptq1_0(&output.w, xin, m.logits.into(), n)?;
+        be.linear_ptq1_0(&output.w(), xin, m.logits.into(), n)?;
         tick!("linear_ptq1_0 (head)");
         Ok(())
     }

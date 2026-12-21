@@ -87,7 +87,8 @@ use std::time::Instant;
 
 use decodrs_api::{Forward, Logits, SnapshotId};
 use decodrs_gguf::{ggml_type, GgufFile, TensorInfo};
-use decodrs_gpu::{AttnArgs, Backend, Buf, DType, GdnArgs, NormKind, PtqMat, View};
+use decodrs_gpu::qmat::QFmt;
+use decodrs_gpu::{AttnArgs, Backend, Buf, DType, GdnArgs, NormKind, PtqMat, QLinear, QMat, View};
 
 use crate::cpu::TraceItem;
 use crate::hparams::{Hparams, ModelError};
@@ -272,10 +273,75 @@ struct Fold {
     signs: Option<View>,
 }
 
-/// One PTQ1_0 matrix on the device (possibly several projections stacked).
+/// The weights of a [`Stack`].
+enum StackW {
+    /// PTQ1_0, the projections row-stacked into one matrix
+    Ptq(PtqMat),
+    /// block-quantised (K-quants, Q8_0, ...): one matrix per projection, in
+    /// output order (the formats of a stack may differ)
+    Q(Vec<QMat>),
+    /// `ffn_gate ; ffn_up` of one block-quantised format as one stacked
+    /// matrix, for [`Backend::linear_q_glu`] (gate, up and SiLU in one launch)
+    Glu(QMat),
+}
+
+/// The projections that read one activation (possibly several stacked).
 struct Stack {
-    w: PtqMat,
+    mat: StackW,
     fold: Option<Fold>,
+}
+
+impl Stack {
+    /// The PTQ1_0 matrix. Only the PTQ1_0-specific passes (decode, drafts,
+    /// wide, multi-sequence) call this, and they are not built for other
+    /// weights ([`GpuModel::is_ptq`]).
+    fn w(&self) -> &PtqMat {
+        match &self.mat {
+            StackW::Ptq(w) => w,
+            StackW::Q(_) | StackW::Glu(_) => unreachable!("a PTQ1_0-only pass on block-quantised weights"),
+        }
+    }
+
+    fn is_ptq(&self) -> bool {
+        matches!(self.mat, StackW::Ptq(_))
+    }
+
+    /// `outs[i].1 = W_i x`, `outs[i].0` rows each, one entry per projection.
+    fn split<B: Backend + ?Sized>(&self, be: &mut B, x: View, outs: &[(usize, View)], n: usize) -> DevResult<()> {
+        match &self.mat {
+            StackW::Ptq(w) => be.linear_ptq1_0_split(w, x, outs, n),
+            StackW::Q(ms) => {
+                debug_assert_eq!(ms.len(), outs.len());
+                let ops: Vec<QLinear> = ms.iter().zip(outs).map(|(w, &(rows, y))| {
+                    debug_assert_eq!(w.rows, rows);
+                    QLinear { w: *w, x, y }
+                }).collect();
+                be.linear_q_many(&ops, n)
+            }
+            StackW::Glu(_) => unreachable!("a GLU stack is applied with linear_q_glu"),
+        }
+    }
+
+    /// `y = W x` (a single projection, or the whole stack for PTQ1_0).
+    fn apply<B: Backend + ?Sized>(&self, be: &mut B, x: View, y: View, n: usize) -> DevResult<()> {
+        match &self.mat {
+            StackW::Ptq(w) => be.linear_ptq1_0(w, x, y, n),
+            StackW::Q(ms) => be.linear_q(&ms[0], x, y, n),
+            StackW::Glu(_) => unreachable!("a GLU stack is applied with linear_q_glu"),
+        }
+    }
+
+    /// `y = res + W x`; `t` is scratch of the output width (unused by PTQ1_0).
+    fn apply_add<B: Backend + ?Sized>(&self, be: &mut B, x: View, res: View, y: View, t: View, n: usize) -> DevResult<()> {
+        match &self.mat {
+            StackW::Ptq(w) => be.linear_ptq1_0_add(w, x, res, y, n),
+            StackW::Q(ms) => {
+                be.linear_q(&ms[0], x, t, n)?;
+                be.add(res, t, y, n * ms[0].rows)
+            }
+            StackW::Glu(_) => unreachable!("a GLU stack is applied with linear_q_glu"),
+        }
+    }
 }
 
 /// A small dense matrix (`ssm_alpha`, `ssm_beta`), row-major `[rows][cols]`.
@@ -289,6 +355,9 @@ struct GdnLayer {
     qkvz: Stack,
     alpha: Dense,
     beta: Dense,
+    /// `[ssm_alpha, ssm_beta]` when they are block-quantised (then `alpha`
+    /// and `beta` are unused)
+    gates_q: Option<Stack>,
     conv: View,
     dt_bias: View,
     a: View,
@@ -325,6 +394,16 @@ struct Layer {
     /// `ffn_gate ++ ffn_up`
     gate_up: Stack,
     down: Stack,
+}
+
+impl Layer {
+    fn is_ptq(&self) -> bool {
+        let mixer = match &self.mixer {
+            Mixer::Gdn(g) => g.qkvz.is_ptq() && g.out.is_ptq() && g.gates_q.is_none(),
+            Mixer::Attn(a) => a.qkv.is_ptq() && a.out.is_ptq(),
+        };
+        mixer && self.gate_up.is_ptq() && self.down.is_ptq()
+    }
 }
 
 /// Views of the activation arena (each holds `chunk` rows).
@@ -424,6 +503,9 @@ pub struct GpuModel<B: Backend> {
     mtp: Option<draft::Mtp>,
     /// the wide pass's buffers and bookkeeping (`GpuOptions::wide`)
     wide: Option<wide::Wide>,
+    /// every matrix is PTQ1_0 (else block-quantised, and only the general
+    /// pass runs)
+    ptq: bool,
 }
 
 fn tensor<'a>(g: &'a GgufFile, name: &str) -> Result<&'a TensorInfo, ModelError> {
@@ -521,10 +603,10 @@ impl<B: Backend> Loader<'_, B> {
             if t.dims != [n_in as u64, n_out as u64] {
                 return unsupported(format!("{name}: dims {:?}, expected [{n_in}, {n_out}]", t.dims));
             }
-            if t.ggml_type != ggml_type::PTQ1_0 {
-                return unsupported(format!("{name}: weight type {} (the device forward pass needs PTQ1_0)", decodrs_gguf::type_name(t.ggml_type)));
-            }
             ts.push(t);
+        }
+        if ts.iter().any(|t| t.ggml_type != ggml_type::PTQ1_0) {
+            return self.stack_q(names, &ts, n_in);
         }
         let fold = self.fold_of(&names[0], n_in)?;
         for name in &names[1..] {
@@ -536,7 +618,44 @@ impl<B: Backend> Loader<'_, B> {
         let rows = n_outs.iter().sum();
         let w = self.be.load_ptq1_0(&bytes, rows, n_in).map_err(dev)?;
         self.weights += bytes.len();
-        Ok(Stack { w, fold })
+        Ok(Stack { mat: StackW::Ptq(w), fold })
+    }
+
+    /// [`Loader::stack`] of block-quantised projections: one device matrix each.
+    fn stack_q(&mut self, names: &[String], ts: &[&TensorInfo], n_in: usize) -> Result<Stack, ModelError> {
+        let mut ms = Vec::with_capacity(ts.len());
+        for (name, t) in names.iter().zip(ts) {
+            let tn = decodrs_gguf::type_name(t.ggml_type);
+            let Some(fmt) = QFmt::from_ggml(t.ggml_type) else {
+                return unsupported(format!("{name}: weight type {tn} (the device forward pass takes PTQ1_0 or a block-quantised format)"));
+            };
+            if self.fold_of(name, n_in)?.is_some() {
+                return unsupported(format!("{name}: Hadamard-folded {tn} weight"));
+            }
+            if !n_in.is_multiple_of(fmt.col_multiple()) {
+                return unsupported(format!("{name}: input width {n_in} is not a multiple of {} for {tn}", fmt.col_multiple()));
+            }
+            let rows = t.dims[1] as usize;
+            ms.push(self.be.load_qmat(fmt, self.g.tensor_bytes(t), rows, n_in, 1, None).map_err(dev)?);
+            self.weights += t.nbytes as usize;
+        }
+        Ok(Stack { mat: StackW::Q(ms), fold: None })
+    }
+
+    /// `ffn_gate` and `ffn_up` as one GLU matrix when both have the same
+    /// block-quantised format, else as [`Loader::stack`] does.
+    fn gate_up(&mut self, gate: String, up: String, n_in: usize, n_ff: usize) -> Result<Stack, ModelError> {
+        let (tg, tu) = (tensor(self.g, &gate)?, tensor(self.g, &up)?);
+        let fmt = QFmt::from_ggml(tg.ggml_type);
+        let dims = [n_in as u64, n_ff as u64];
+        match fmt {
+            Some(fmt) if tu.ggml_type == tg.ggml_type && tg.dims == dims && tu.dims == dims && n_in.is_multiple_of(fmt.col_multiple()) && self.fold_of(&gate, n_in)?.is_none() => {
+                let w = self.be.load_qmat_glu(fmt, self.g.tensor_bytes(tg), self.g.tensor_bytes(tu), n_ff, n_in, 1).map_err(dev)?;
+                self.weights += (tg.nbytes + tu.nbytes) as usize;
+                Ok(Stack { mat: StackW::Glu(w), fold: None })
+            }
+            _ => self.stack(&[gate, up], n_in, &[n_ff, n_ff]),
+        }
     }
 }
 
@@ -671,10 +790,16 @@ impl<B: Backend> GpuModel<B> {
 
         // ---- embedding table (row-major PTQ1_0, used by the gather op)
         let te = tensor(&g, "token_embd.weight")?;
-        if te.ggml_type != ggml_type::PTQ1_0 {
-            return unsupported(format!("token_embd.weight: type {} (the device forward pass needs PTQ1_0)", decodrs_gguf::type_name(te.ggml_type)));
+        // PTQ1_0 weights throughout, or block-quantised ones (no PTQ1_0 at all)
+        let ptq = te.ggml_type == ggml_type::PTQ1_0;
+        if !ptq && QFmt::from_ggml(te.ggml_type).is_none() {
+            return unsupported(format!("token_embd.weight: type {} (the device forward pass takes PTQ1_0 or a block-quantised format)", decodrs_gguf::type_name(te.ggml_type)));
         }
-        let (embd, host_embd) = if mtp_il.is_some() {
+        if !ptq && mtp_il.is_some() {
+            return unsupported("an MTP draft head on block-quantised weights".into());
+        }
+        // a block-quantised table is read on the host: a few rows per pass
+        let (embd, host_embd) = if mtp_il.is_some() || !ptq {
             (None, Some(te.clone()))
         } else {
             let embd = ld.be.alloc(te.nbytes as usize).map_err(dev)?;
@@ -708,6 +833,9 @@ impl<B: Backend> GpuModel<B> {
                 if t.dims != [e as u64, nv as u64] {
                     return unsupported(format!("{name}: dims {:?}, expected [{e}, {nv}]", t.dims));
                 }
+                if QFmt::from_ggml(t.ggml_type).is_some() {
+                    continue; // loaded with the layer's matrices (`gates_q`)
+                }
                 if ld.fold_of(&name, e)?.is_some() {
                     return unsupported(format!("{name}: Hadamard-folded dense weight"));
                 }
@@ -728,7 +856,7 @@ impl<B: Backend> GpuModel<B> {
         let matrices: usize = g
             .tensors()
             .iter()
-            .filter(|t| t.ggml_type == ggml_type::PTQ1_0 && t.name != "token_embd.weight")
+            .filter(|t| (t.ggml_type == ggml_type::PTQ1_0 || QFmt::from_ggml(t.ggml_type).is_some()) && t.name != "token_embd.weight")
             .filter(|t| !is_extra_block(&t.name, hp.n_layer))
             .map(|t| t.nbytes as usize)
             .sum();
@@ -745,13 +873,21 @@ impl<B: Backend> GpuModel<B> {
                 ig += 1;
                 let out = ld.stack(&[n("ssm_out")], value_dim, &[e])?;
                 let grouped = out.fold.is_some() && hp.hadamard.as_ref().is_some_and(|h| h.gdn_v_grouped);
-                let alpha = dense_iter.next().expect("one per gdn layer");
-                let beta = dense_iter.next().expect("one per gdn layer");
-                let alpha_beta_stacked = alpha.dtype == beta.dtype && alpha.w.buf == beta.w.buf && beta.w.off == alpha.w.off + nv * e * alpha.dtype.size();
+                let gates_q = match QFmt::from_ggml(tensor(&g, &n("ssm_alpha"))?.ggml_type) {
+                    Some(_) => Some(ld.stack(&[n("ssm_alpha"), n("ssm_beta")], e, &[nv, nv])?),
+                    None => None,
+                };
+                let (alpha, beta) = match gates_q {
+                    // placeholders: nothing reads them
+                    Some(_) => (Dense { w: dense.at(0), dtype: DType::F32 }, Dense { w: dense.at(0), dtype: DType::F32 }),
+                    None => (dense_iter.next().expect("one per gdn layer"), dense_iter.next().expect("one per gdn layer")),
+                };
+                let alpha_beta_stacked = gates_q.is_none() && alpha.dtype == beta.dtype && alpha.w.buf == beta.w.buf && beta.w.off == alpha.w.off + nv * e * alpha.dtype.size();
                 Mixer::Gdn(Box::new(GdnLayer {
                     qkvz: ld.stack(&[n("attn_qkv"), n("attn_gate")], e, &[conv_dim, value_dim])?,
                     alpha,
                     beta,
+                    gates_q,
                     alpha_beta_stacked,
                     conv: pv(sm.mixer[0]),
                     dt_bias: pv(sm.mixer[1]),
@@ -778,7 +914,7 @@ impl<B: Backend> GpuModel<B> {
                 attn_norm: pv(sm.attn_norm),
                 post_norm: pv(sm.post_norm),
                 mixer,
-                gate_up: ld.stack(&[n("ffn_gate"), n("ffn_up")], e, &[n_ff, n_ff])?,
+                gate_up: ld.gate_up(n("ffn_gate"), n("ffn_up"), e, n_ff)?,
                 down: ld.stack(&[n("ffn_down")], n_ff, &[e])?,
             });
         }
@@ -795,13 +931,16 @@ impl<B: Backend> GpuModel<B> {
             }
             None => None,
         };
-        let dec = draft::Decode::new(&mut be, &hp).map_err(dev)?;
+        let mut dec = draft::Decode::new(&mut be, &hp).map_err(dev)?;
+        // the decode, draft and wide passes are written for PTQ1_0 weights
+        let ptq = ptq && output.is_ptq() && layers.iter().all(|l| l.is_ptq());
+        dec.enabled = ptq;
         // the wide pass writes both gates of a token with one launch
         let stacked = layers.iter().all(|l| match &l.mixer {
             Mixer::Gdn(g) => g.alpha_beta_stacked,
             Mixer::Attn(_) => true,
         });
-        let wide = if opts.wide && mtp.is_some() && stacked { Some(wide::Wide::new(&mut be, &hp, plan.state).map_err(dev)?) } else { None };
+        let wide = if opts.wide && mtp.is_some() && stacked && ptq { Some(wide::Wide::new(&mut be, &hp, plan.state).map_err(dev)?) } else { None };
 
         be.sync().map_err(dev)?;
         let (free_after, _) = be.mem_info().map_err(dev)?;
@@ -833,11 +972,18 @@ impl<B: Backend> GpuModel<B> {
             dec,
             mtp,
             wide,
+            ptq,
         })
     }
 
     pub fn hparams(&self) -> &Hparams {
         &self.hp
+    }
+
+    /// Every matrix is PTQ1_0. Otherwise (block-quantised weights) only the
+    /// general pass is built: no decode pass, drafts, wide or batched passes.
+    pub fn is_ptq(&self) -> bool {
+        self.ptq
     }
     pub fn options(&self) -> &GpuOptions {
         &self.opts
@@ -1011,10 +1157,14 @@ impl<B: Backend> GpuModel<B> {
                     // alpha / beta read the plain normed activation
                     let xin = r.norm_fold(s.x, s.h, s.xh, true, e, layer.attn_norm, eps, g.qkvz.fold)?;
                     r.emit(l, "attn_norm", s.h, e)?;
-                    op!("linear gdn qkv+gate", linear_ptq1_0_split(&g.qkvz.w, xin, &[(conv_dim, qkv), (value_dim, z)], n));
+                    g.qkvz.split(r.be, xin, &[(conv_dim, qkv), (value_dim, z)], n)?;
+                    r.tick("linear gdn qkv+gate")?;
                     r.emit(l, "linear_attn_qkv_mixed", qkv, conv_dim)?;
                     r.emit(l, "z", z, value_dim)?;
-                    if n == 1 && g.alpha_beta_stacked {
+                    if let Some(gq) = &g.gates_q {
+                        gq.split(r.be, s.h, &[(nv, al), (nv, be_)], n)?;
+                        r.tick("linear alpha+beta")?;
+                    } else if n == 1 && g.alpha_beta_stacked {
                         // one launch: rows [alpha | beta] -> [al | be_]
                         op!("linear_dense", linear_dense(g.alpha.w, g.alpha.dtype, 2 * nv, e, s.h, al, 1));
                     } else {
@@ -1061,13 +1211,14 @@ impl<B: Backend> GpuModel<B> {
                             r.fold(fold, xin, rg, value_dim)?
                         }
                     };
-                    r.residual(&g.out.w, xin, s.x, s.t, fused, "linear ssm_out", l, "linear_attn_out", e)?;
+                    r.residual(&g.out, xin, s.x, s.t, fused, "linear ssm_out", l, "linear_attn_out", e)?;
                 }
                 Mixer::Attn(a) => {
                     let (qf, k, qn, ao, kn, v) = (s.a0, s.a1, s.a2, s.a3, s.a4, s.a5);
                     let xin = r.norm_fold(s.x, s.h, s.xh, false, e, layer.attn_norm, eps, a.qkv.fold)?;
                     r.emit(l, "attn_norm", s.h, e)?;
-                    op!("linear attn q+k+v", linear_ptq1_0_split(&a.qkv.w, xin, &[(2 * attn_w, qf), (kv_w, k), (kv_w, v)], n));
+                    a.qkv.split(r.be, xin, &[(2 * attn_w, qf), (kv_w, k), (kv_w, v)], n)?;
+                    r.tick("linear attn q+k+v")?;
                     r.emit(l, "Qcur_full", qf, 2 * attn_w)?;
                     // attn_q emits, per head, [query(hd) | gate(hd)]
                     op!("norm heads", norm(NormKind::Rms, qf, 2 * hd, qn, n * nh, hd, Some(a.q_norm), eps));
@@ -1091,7 +1242,7 @@ impl<B: Backend> GpuModel<B> {
                     op!("sigmoid_mul", sigmoid_mul(qf.add_f32(hd), 2 * hd, ao, ao, n * nh, hd));
                     r.emit(l, "attn_gated", ao, attn_w)?;
                     let xin = r.fold(a.out.fold, ao, ao, attn_w)?;
-                    r.residual(&a.out.w, xin, s.x, s.t, fused, "linear attn_out", l, "attn_output", e)?;
+                    r.residual(&a.out, xin, s.x, s.t, fused, "linear attn_out", l, "attn_output", e)?;
                 }
             }
             r.emit(l, "attn_residual", s.x, e)?;
@@ -1099,7 +1250,17 @@ impl<B: Backend> GpuModel<B> {
             // ---- feed-forward: down(silu(gate(h)) * up(h))
             let xin = r.norm_fold(s.x, s.h, s.xh, false, e, layer.post_norm, eps, layer.gate_up.fold)?;
             r.emit(l, "attn_post_norm", s.h, e)?;
-            op!("linear ffn gate+up", linear_ptq1_0_split(&layer.gate_up.w, xin, &[(n_ff, s.gate), (n_ff, s.up)], n));
+            if let StackW::Glu(w) = &layer.gate_up.mat {
+                // silu(gate) * up straight out of the product
+                r.be.linear_q_glu(w, xin, s.up, n)?;
+                r.tick("linear ffn gate+up+silu")?;
+                r.emit(l, "ffn_swiglu", s.up, n_ff)?;
+                r.residual(&layer.down, s.up, s.x, s.t, fused, "linear ffn_down", l, "ffn_out", e)?;
+                r.emit(l, "l_out", s.x, e)?;
+                continue;
+            }
+            layer.gate_up.split(r.be, xin, &[(n_ff, s.gate), (n_ff, s.up)], n)?;
+            r.tick("linear ffn gate+up")?;
             let xin = match layer.down.fold {
                 Some(f) if fused => {
                     op!("gated_fold", gated_fold(s.up, Some(s.gate), s.up, n, n_ff, f.block, f.signs, None, None));
@@ -1111,7 +1272,7 @@ impl<B: Backend> GpuModel<B> {
                     r.fold(fold, s.up, s.up, n_ff)?
                 }
             };
-            r.residual(&layer.down.w, xin, s.x, s.t, fused, "linear ffn_down", l, "ffn_out", e)?;
+            r.residual(&layer.down, xin, s.x, s.t, fused, "linear ffn_down", l, "ffn_out", e)?;
             r.emit(l, "l_out", s.x, e)?;
         }
 
@@ -1130,7 +1291,8 @@ impl<B: Backend> GpuModel<B> {
                 r.norm_fold(s.x.add_f32(last), s.h, s.xh, false, e, *out_norm, eps, output.fold)?
             };
             r.n = r_n;
-            op!("linear lm_head", linear_ptq1_0(&output.w, xin, s.logits, 1));
+            output.apply(r.be, xin, s.logits, 1)?;
+            r.tick("linear lm_head")?;
         }
         Ok(())
     }
@@ -1207,12 +1369,12 @@ impl<B: Backend> Run<'_, '_, B> {
     /// `x += W xin`. Unfused (for a trace) the product goes through `t` and
     /// is reported as `trace_name`.
     #[allow(clippy::too_many_arguments)]
-    fn residual(&mut self, w: &PtqMat, xin: View, x: View, t: View, fused: bool, prof_name: &'static str, layer: Option<usize>, trace_name: &'static str, width: usize) -> DevResult<()> {
+    fn residual(&mut self, w: &Stack, xin: View, x: View, t: View, fused: bool, prof_name: &'static str, layer: Option<usize>, trace_name: &'static str, width: usize) -> DevResult<()> {
         if fused {
-            self.be.linear_ptq1_0_add(w, xin, x, x, self.n)?;
+            w.apply_add(self.be, xin, x, x, t, self.n)?;
             return self.tick(prof_name);
         }
-        self.be.linear_ptq1_0(w, xin, t, self.n)?;
+        w.apply(self.be, xin, t, self.n)?;
         self.tick(prof_name)?;
         self.emit(layer, trace_name, t, width)?;
         self.be.add(x, t, x, self.n * width)?;

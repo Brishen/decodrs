@@ -94,6 +94,7 @@ once, and `--backend gpu2` uses two cards. Add `--port 8080` (the default) or an
 | Ternary Bonsai 2 27B, MTP drafting | 1x 3080 / 3090 | `decodrs-server -m Ternary-Bonsai-2-27B-PTQ1_0-mtp.gguf -c 28672 --snapshots 4` |
 | Ternary Bonsai 2 27B, a replica per card | 2x 3090 | `decodrs-server -m Ternary-Bonsai-2-27B-PTQ1_0-mtp.gguf --backend gpu2 -np 8 -c 32768` |
 | Qwen3-0.6B, many short requests | 1x 3090 | `decodrs-server -m qwen3-0.6b-q8_0.gguf -np 64 -c 4096` |
+| Qwen3.5-27B dense, K-quants (e.g. Gliese Q5_K_M), one slot | 1x 3090 | `DECODRS_PASS_REPLAY=1 decodrs-server -m Gliese-Qwen3.5-27B-Abliterated-Caption.Q5_K_M.gguf -c 32768` |
 
 The DFlash2 drafter and the NVFP4 weights are converted from their Hugging Face repositories first
 (3 s and 2 minutes). The NVFP4 build reuses shard 2 of the UD-IQ4_XS GGUF through a symlink:
@@ -231,6 +232,8 @@ GGUF file. The change is decodrs against the reference at each prompt size.
 | | | decodrs (provisional) | 155.7 / 151.4 / 151.3 | +41% / +39% / +41% | 2025 / 3121 / 2948 | +246% / +13% / -12% |
 | | | decodrs + built-in MTP `n2` (`--spec-type draft-mtp`) | 257.7 *(probe.py)* / 201.2 *(49K)* / 196.7 *(122K q4_0)* | +38% / +48% / +46% vs llama.cpp MTP `n2` | 3015 / 2663 / 2684 | |
 | | | decodrs + DFlash2 (`DECODRS_Q4_DFLASH`, provisional) | 257.8 / 189.7 / 169.4 *(439.5 on probe.py)* | +134% / +74% / +58% | 2053 / 3088 / 2936 | +250% / +12% / -13% |
+| Qwen3.5-27B dense, Q5_K_M (Gliese, 2026-12-21) | 2x RTX 3090, layers split | reference: llama.cpp (`-sm layer`, `-ub 1024`) | 41.0 / 40.7 / 39.9 | | 1113 / 1237 / 1825 | |
+| | RTX 3090 | decodrs (`DECODRS_PASS_REPLAY=1`) | 37.7 / 37.3 / 36.2 | -8% / -8% / -9% | 1101 / 1092 / 1077 | -1% / -12% / -41% |
 | Qwen4-35B-A3B (NVFP4) | RTX 3090 | decodrs + DFlash2 (`RadixArk/Qwen4-35B-A3B-NVFP4`, provisional) | 242.3 / 163.3 / 164.7 | +120% / +50% / +54% | 2038 / 3062 / 2907 | +248% / +11% / -13% |
 
 ![Decode and prefill speed per model, decodrs against its reference server](docs/speeds.svg)
@@ -246,6 +249,11 @@ General; 4/4 next-token + greedy on Coder) with strict recorded fingerprints. Qw
 labelled provisional: 17 of 17 next-token prompts pass, while `greedy_a3b` disagrees on 3 of 1,717
 teacher-forced steps (`p100_prose` steps 10, 83, 298) against a llama.cpp reference that itself
 varies with batching; see [`docs/qwen4-35b-accuracy.md`](docs/qwen4-35b-accuracy.md).
+The Qwen3.5-27B K-quant row (prompts of 958 / 2,941 / 9,085 tokens: the model's chat template adds
+a long system prompt) runs the `qwen35` forward pass on the existing Q5_K / Q6_K kernels, one
+request at a time: no MTP drafting and no `-np` above 1 yet. It passes `tests/gliese27_reference.rs`
+(argmax equal on 6 of 6 prompts, 300 of 300 greedy tokens on prose; code diverges at a 0.05 tie).
+Its reference uses two cards; decodrs on two (`--backend gpu2`) is slower (33.0 tok/s).
 
 ### Many short requests (Qwen3-0.6B)
 

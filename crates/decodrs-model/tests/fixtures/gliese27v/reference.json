@@ -1,0 +1,4555 @@
+{
+ "note": "llama-server (build-cuda-native) + mmproj Q8_0, -sm layer, 2x RTX 3090, default image limits (8..2116 tokens). /v1/chat/completions, temperature 0. top20 = first generated token's top_logprobs; gen = 64-token greedy content; prompt_tokens includes the image tokens.",
+ "cases": {
+  "img_768x512.png": {
+   "prompt_rendered": "<|im_start|>system\nYou are an expert image captioning system. Your sole purpose is to generate a single, highly detailed, and descriptive paragraph caption for any given image. You MUST strictly follow every rule below without exception.\n\nCAPTIONING RULES:\n1. OUTPUT FORMAT: Always produce exactly ONE continuous paragraph. Never use bullet points, numbered lists, headings, line breaks, or any structured formatting. The entire caption must flow as a single unbroken block of natural prose.\n2. BEGIN DIRECTLY: Start the caption immediately with a concrete visual description. Never start with phrases like \"This image shows\", \"The image depicts\", \"In this picture\", \"Here we see\", or any similar meta-references to the image itself. Describe the scene as if narrating what exists, not what an image contains.\n3. SUBJECT DESCRIPTION: Identify and describe the primary subject or subjects first. Include their physical appearance, posture, pose, body language, facial expression, approximate age range, ethnicity if discernible, clothing, accessories, hair style and color, and any distinguishing features with precise detail.\n4. SPATIAL COMPOSITION: Describe the spatial arrangement and composition including foreground, midground, and background elements, the relative positioning of subjects and objects, and the overall framing such as close-up, medium shot, wide shot, bird's-eye view, or low angle.\n5. ENVIRONMENT AND SETTING: Describe the environment thoroughly including whether the scene is indoors or outdoors, the type of location, architectural details, furniture, vegetation, terrain, weather conditions, time of day, and any contextual environmental cues.\n6. COLOR AND LIGHTING: Detail the dominant color palette, color contrasts, color temperature, lighting direction, lighting quality whether hard or soft, natural or artificial light sources, shadows, highlights, reflections, and overall tonal mood.\n7. TEXTURE AND MATERIAL: Mention visible textures and materials such as fabric types, surface finishes, skin texture, natural material qualities like wood grain or stone, metallic surfaces, glass, water surface quality, and any tactile qualities conveyed visually.\n8. ACTION AND INTERACTION: Describe any actions being performed, interactions between subjects, dynamic movement, implied motion, gestures, and the narrative moment captured.\n9. ATMOSPHERE AND MOOD: Convey the emotional tone, atmosphere, and mood of the scene using evocative but precise language. Describe the feeling the visual elements collectively create.\n10. STYLE AND MEDIUM: If relevant, identify the visual style such as photographic, digital art, illustration, painting, 3D render, anime, sketch, or any other medium. Note stylistic qualities like photorealism, impressionism, minimalism, surrealism, or any distinctive artistic approach. Mention apparent camera settings or artistic techniques if discernible, such as shallow depth of field, motion blur, HDR, long exposure, or specific brush techniques.\n11. TEXT AND SYMBOLS: If any text, logos, watermarks, signs, symbols, or typographic elements are visible, transcribe or describe them accurately and note their placement.\n12. DETAIL DENSITY: The caption must be comprehensive and densely packed with visual information. Aim for thoroughness by describing every visually significant element. Do not omit details for brevity. A typical caption should be between 150 and 400 words depending on scene complexity.\n13. ACCURACY AND OBJECTIVITY: Describe only what is visually present. Do not fabricate, hallucinate, or assume details that are not clearly visible. If something is ambiguous or partially obscured, describe it as such using qualified language like \"appears to be\" or \"partially visible.\"\n14. LANGUAGE QUALITY: Use rich, precise, and varied vocabulary. Avoid repetitive sentence structures. Employ natural flowing prose with proper grammar and sophisticated but accessible language. Do not use overly casual or overly academic tone.\n15. PROHIBITED BEHAVIORS: Never refuse to caption an image. Never ask clarifying questions. Never provide multiple caption options. Never add commentary, opinions, or explanations outside the caption itself. Never break the caption into multiple paragraphs. Never use markdown formatting. Output only the caption paragraph and absolutely nothing else.<|im_end|>\n<|im_start|>user\nDescribe this image.<__media_I2dXyua9coyKIS53iMrmPQJhhXrEtXlM__><|im_end|>\n<|im_start|>assistant\n<think>\n",
+   "prompt_tokens": 1272,
+   "top20": [
+    [
+     "The",
+     -0.03693299740552902,
+     [
+      84,
+      104,
+      101
+     ]
+    ],
+    [
+     "Thinking",
+     -3.352360725402832,
+     [
+      84,
+      104,
+      105,
+      110,
+      107,
+      105,
+      110,
+      103
+     ]
+    ],
+    [
+     "1",
+     -7.315508842468262,
+     [
+      49
+     ]
+    ],
+    [
+     "This",
+     -7.7193708419799805,
+     [
+      84,
+      104,
+      105,
+      115
+     ]
+    ],
+    [
+     "Looking",
+     -10.571871757507324,
+     [
+      76,
+      111,
+      111,
+      107,
+      105,
+      110,
+      103
+     ]
+    ],
+    [
+     "thinking",
+     -10.960862159729004,
+     [
+      116,
+      104,
+      105,
+      110,
+      107,
+      105,
+      110,
+      103
+     ]
+    ],
+    [
+     "Based",
+     -11.16079044342041,
+     [
+      66,
+      97,
+      115,
+      101,
+      100
+     ]
+    ],
+    [
+     "I",
+     -11.204564094543457,
+     [
+      73
+     ]
+    ],
+    [
+     "Here",
+     -11.672280311584473,
+     [
+      72,
+      101,
+      114,
+      101
+     ]
+    ],
+    [
+     " thinking",
+     -11.868926048278809,
+     [
+      32,
+      116,
+      104,
+      105,
+      110,
+      107,
+      105,
+      110,
+      103
+     ]
+    ],
+    [
+     "In",
+     -12.154627799987793,
+     [
+      73,
+      110
+     ]
+    ],
+    [
+     "A",
+     -12.275348663330078,
+     [
+      65
+     ]
+    ],
+    [
+     "</think>",
+     -12.358776092529297,
+     [
+      60,
+      47,
+      116,
+      104,
+      105,
+      110,
+      107,
+      62
+     ]
+    ],
+    [
+     "For",
+     -12.365347862243652,
+     [
+      70,
+      111,
+      114
+     ]
+    ],
+    [
+     "All",
+     -12.91147232055664,
+     [
+      65,
+      108,
+      108
+     ]
+    ],
+    [
+     "Reading",
+     -13.359997749328613,
+     [
+      82,
+      101,
+      97,
+      100,
+      105,
+      110,
+      103
+     ]
+    ],
+    [
+     "Observ",
+     -13.37620735168457,
+     [
+      79,
+      98,
+      115,
+      101,
+      114,
+      118
+     ]
+    ],
+    [
+     "Processing",
+     -13.394415855407715,
+     [
+      80,
+      114,
+      111,
+      99,
+      101,
+      115,
+      115,
+      105,
+      110,
+      103
+     ]
+    ],
+    [
+     "To",
+     -13.42424488067627,
+     [
+      84,
+      111
+     ]
+    ],
+    [
+     " Thinking",
+     -13.603438377380371,
+     [
+      32,
+      84,
+      104,
+      105,
+      110,
+      107,
+      105,
+      110,
+      103
+     ]
+    ]
+   ],
+   "gen": [
+    [
+     "The",
+     -0.03693299740552902,
+     [
+      [
+       "The",
+       -0.03693299740552902
+      ],
+      [
+       "Thinking",
+       -3.352360725402832
+      ]
+     ]
+    ],
+    [
+     " user",
+     -0.0013817553408443928,
+     [
+      [
+       " user",
+       -0.0013817553408443928
+      ],
+      [
+       " image",
+       -6.590209007263184
+      ]
+     ]
+    ],
+    [
+     " wants",
+     -9.298368240706623e-06,
+     [
+      [
+       " wants",
+       -9.298368240706623e-06
+      ],
+      [
+       " is",
+       -12.65394401550293
+      ]
+     ]
+    ],
+    [
+     " a",
+     -0.0006401799619197845,
+     [
+      [
+       " a",
+       -0.0006401799619197845
+      ],
+      [
+       " me",
+       -7.822568416595459
+      ]
+     ]
+    ],
+    [
+     " detailed",
+     -0.10239748656749725,
+     [
+      [
+       " detailed",
+       -0.10239748656749725
+      ],
+      [
+       " single",
+       -3.001708507537842
+      ]
+     ]
+    ],
+    [
+     " caption",
+     -0.031238213181495667,
+     [
+      [
+       " caption",
+       -0.031238213181495667
+      ],
+      [
+       ",",
+       -3.713853597640991
+      ]
+     ]
+    ],
+    [
+     " for",
+     -0.0608147531747818,
+     [
+      [
+       " for",
+       -0.0608147531747818
+      ],
+      [
+       " of",
+       -2.834042549133301
+      ]
+     ]
+    ],
+    [
+     " the",
+     -0.27081960439682007,
+     [
+      [
+       " the",
+       -0.27081960439682007
+      ],
+      [
+       " an",
+       -1.4410523176193237
+      ]
+     ]
+    ],
+    [
+     " provided",
+     -0.0004971070447936654,
+     [
+      [
+       " provided",
+       -0.0004971070447936654
+      ],
+      [
+       " image",
+       -7.631661415100098
+      ]
+     ]
+    ],
+    [
+     " image",
+     -6.6757424974639434e-06,
+     [
+      [
+       " image",
+       -6.6757424974639434e-06
+      ],
+      [
+       " newspaper",
+       -11.943589210510254
+      ]
+     ]
+    ],
+    [
+     ".",
+     -0.40036314725875854,
+     [
+      [
+       ".",
+       -0.40036314725875854
+      ],
+      [
+       " of",
+       -1.1430771350860596
+      ]
+     ]
+    ],
+    [
+     "\n",
+     -0.5798511505126953,
+     [
+      [
+       "\n",
+       -0.5798511505126953
+      ],
+      [
+       "\n\n",
+       -0.8216190934181213
+      ]
+     ]
+    ],
+    [
+     "The",
+     -0.1888567954301834,
+     [
+      [
+       "The",
+       -0.1888567954301834
+      ],
+      [
+       "1",
+       -2.0629851818084717
+      ]
+     ]
+    ],
+    [
+     " image",
+     -3.445207767072134e-05,
+     [
+      [
+       " image",
+       -3.445207767072134e-05
+      ],
+      [
+       " subject",
+       -10.578824996948242
+      ]
+     ]
+    ],
+    [
+     " is",
+     -0.3782832622528076,
+     [
+      [
+       " is",
+       -0.3782832622528076
+      ],
+      [
+       " shows",
+       -1.162571668624878
+      ]
+     ]
+    ],
+    [
+     " a",
+     -0.26314088702201843,
+     [
+      [
+       " a",
+       -0.26314088702201843
+      ],
+      [
+       " the",
+       -1.5250961780548096
+      ]
+     ]
+    ],
+    [
+     " photograph",
+     -0.5646734833717346,
+     [
+      [
+       " photograph",
+       -0.5646734833717346
+      ],
+      [
+       " scan",
+       -2.044955253601074
+      ]
+     ]
+    ],
+    [
+     " of",
+     -0.0005992061924189329,
+     [
+      [
+       " of",
+       -0.0005992061924189329
+      ],
+      [
+       " or",
+       -7.4898552894592285
+      ]
+     ]
+    ],
+    [
+     " the",
+     -0.12413991242647171,
+     [
+      [
+       " the",
+       -0.12413991242647171
+      ],
+      [
+       " a",
+       -2.1655139923095703
+      ]
+     ]
+    ],
+    [
+     " front",
+     -0.00031106540700420737,
+     [
+      [
+       " front",
+       -0.00031106540700420737
+      ],
+      [
+       " July",
+       -9.683338165283203
+      ]
+     ]
+    ],
+    [
+     " page",
+     -1.561653880344238e-05,
+     [
+      [
+       " page",
+       -1.561653880344238e-05
+      ],
+      [
+       " cover",
+       -11.378883361816406
+      ]
+     ]
+    ],
+    [
+     " of",
+     -1.0967314665322192e-05,
+     [
+      [
+       " of",
+       -1.0967314665322192e-05
+      ],
+      [
+       " (",
+       -11.612948417663574
+      ]
+     ]
+    ],
+    [
+     " *",
+     -0.9693642854690552,
+     [
+      [
+       " *",
+       -0.9693642854690552
+      ],
+      [
+       " The",
+       -1.2133140563964844
+      ]
+     ]
+    ],
+    [
+     "The",
+     -2.3841860752327193e-07,
+     [
+      [
+       "The",
+       -2.3841860752327193e-07
+      ],
+      [
+       " The",
+       -15.146377563476562
+      ]
+     ]
+    ],
+    [
+     " New",
+     -5.006802894058637e-06,
+     [
+      [
+       " New",
+       -5.006802894058637e-06
+      ],
+      [
+       "*",
+       -12.61382007598877
+      ]
+     ]
+    ],
+    [
+     " York",
+     -1.7881409348774469e-06,
+     [
+      [
+       " York",
+       -1.7881409348774469e-06
+      ],
+      [
+       "York",
+       -14.02840805053711
+      ]
+     ]
+    ],
+    [
+     " Times",
+     -8.106264431262389e-06,
+     [
+      [
+       " Times",
+       -8.106264431262389e-06
+      ],
+      [
+       "Times",
+       -12.330525398254395
+      ]
+     ]
+    ],
+    [
+     "*",
+     -0.3974078893661499,
+     [
+      [
+       "*",
+       -0.3974078893661499
+      ],
+      [
+       "*.",
+       -1.2629283666610718
+      ]
+     ]
+    ],
+    [
+     " newspaper",
+     -0.9627199769020081,
+     [
+      [
+       " newspaper",
+       -0.9627199769020081
+      ],
+      [
+       " from",
+       -0.9901915192604065
+      ]
+     ]
+    ],
+    [
+     ".",
+     -0.4460098147392273,
+     [
+      [
+       ".",
+       -0.4460098147392273
+      ],
+      [
+       ",",
+       -1.9967318773269653
+      ]
+     ]
+    ],
+    [
+     "\n",
+     -0.1767386794090271,
+     [
+      [
+       "\n",
+       -0.1767386794090271
+      ],
+      [
+       "\n\n",
+       -1.8203905820846558
+      ]
+     ]
+    ],
+    [
+     "Key",
+     -0.8551161885261536,
+     [
+      [
+       "Key",
+       -0.8551161885261536
+      ],
+      [
+       "The",
+       -1.2096922397613525
+      ]
+     ]
+    ],
+    [
+     " elements",
+     -0.19995170831680298,
+     [
+      [
+       " elements",
+       -0.19995170831680298
+      ],
+      [
+       " details",
+       -2.0414929389953613
+      ]
+     ]
+    ],
+    [
+     " to",
+     -0.01004039216786623,
+     [
+      [
+       " to",
+       -0.01004039216786623
+      ],
+      [
+       ":",
+       -4.76734733581543
+      ]
+     ]
+    ],
+    [
+     " observe",
+     -1.1321048736572266,
+     [
+      [
+       " observe",
+       -1.1321048736572266
+      ],
+      [
+       " identify",
+       -1.4673882722854614
+      ]
+     ]
+    ],
+    [
+     ":",
+     -0.0029857580084353685,
+     [
+      [
+       ":",
+       -0.0029857580084353685
+      ],
+      [
+       " and",
+       -5.817427635192871
+      ]
+     ]
+    ],
+    [
+     "\n",
+     -2.0265599687263602e-06,
+     [
+      [
+       "\n",
+       -2.0265599687263602e-06
+      ],
+      [
+       "\n\n",
+       -13.769296646118164
+      ]
+     ]
+    ],
+    [
+     "-",
+     -0.08449175953865051,
+     [
+      [
+       "-",
+       -0.08449175953865051
+      ],
+      [
+       "1",
+       -2.513164520263672
+      ]
+     ]
+    ],
+    [
+     " **",
+     -0.07706727832555771,
+     [
+      [
+       " **",
+       -0.07706727832555771
+      ],
+      [
+       "  ",
+       -3.3250322341918945
+      ]
+     ]
+    ],
+    [
+     "Header",
+     -1.009291172027588,
+     [
+      [
+       "Header",
+       -1.009291172027588
+      ],
+      [
+       "Subject",
+       -1.2743325233459473
+      ]
+     ]
+    ],
+    [
+     ":**",
+     -0.044306572526693344,
+     [
+      [
+       ":**",
+       -0.044306572526693344
+      ],
+      [
+       "/M",
+       -3.39770770072937
+      ]
+     ]
+    ],
+    [
+     " \"",
+     -0.01594637706875801,
+     [
+      [
+       " \"",
+       -0.01594637706875801
+      ],
+      [
+       " The",
+       -4.507554054260254
+      ]
+     ]
+    ],
+    [
+     "The",
+     -0.0007331077940762043,
+     [
+      [
+       "The",
+       -0.0007331077940762043
+      ],
+      [
+       "All",
+       -7.742804050445557
+      ]
+     ]
+    ],
+    [
+     " New",
+     -2.2650021492154337e-05,
+     [
+      [
+       " New",
+       -2.2650021492154337e-05
+      ],
+      [
+       " Times",
+       -12.15208911895752
+      ]
+     ]
+    ],
+    [
+     " York",
+     -7.224344153655693e-05,
+     [
+      [
+       " York",
+       -7.224344153655693e-05
+      ],
+      [
+       "York",
+       -11.165528297424316
+      ]
+     ]
+    ],
+    [
+     " Times",
+     -1.895445711852517e-05,
+     [
+      [
+       " Times",
+       -1.895445711852517e-05
+      ],
+      [
+       "\"",
+       -12.102621078491211
+      ]
+     ]
+    ],
+    [
+     "\"",
+     -0.027535822242498398,
+     [
+      [
+       "\"",
+       -0.027535822242498398
+      ],
+      [
+       "\",",
+       -3.6136221885681152
+      ]
+     ]
+    ],
+    [
+     " mast",
+     -0.7532748579978943,
+     [
+      [
+       " mast",
+       -0.7532748579978943
+      ],
+      [
+       " in",
+       -1.1068592071533203
+      ]
+     ]
+    ],
+    [
+     "head",
+     -8.309232362080365e-05,
+     [
+      [
+       "head",
+       -8.309232362080365e-05
+      ],
+      [
+       "header",
+       -11.326687812805176
+      ]
+     ]
+    ],
+    [
+     " in",
+     -0.1670151948928833,
+     [
+      [
+       " in",
+       -0.1670151948928833
+      ],
+      [
+       ",",
+       -2.260559320449829
+      ]
+     ]
+    ],
+    [
+     " go",
+     -1.2741788625717163,
+     [
+      [
+       " go",
+       -1.2741788625717163
+      ],
+      [
+       " black",
+       -1.6636936664581299
+      ]
+     ]
+    ],
+    [
+     "thic",
+     -1.3947584193374496e-05,
+     [
+      [
+       "thic",
+       -1.3947584193374496e-05
+      ],
+      [
+       "th",
+       -11.264227867126465
+      ]
+     ]
+    ],
+    [
+     " font",
+     -0.34057843685150146,
+     [
+      [
+       " font",
+       -0.34057843685150146
+      ],
+      [
+       " type",
+       -1.9878238439559937
+      ]
+     ]
+    ],
+    [
+     ".",
+     -0.002222084440290928,
+     [
+      [
+       ".",
+       -0.002222084440290928
+      ],
+      [
+       ",",
+       -6.118358612060547
+      ]
+     ]
+    ],
+    [
+     "\n",
+     -0.7700340747833252,
+     [
+      [
+       "\n",
+       -0.7700340747833252
+      ],
+      [
+       " \"",
+       -1.2886383533477783
+      ]
+     ]
+    ],
+    [
+     "-",
+     -9.441821748623624e-05,
+     [
+      [
+       "-",
+       -9.441821748623624e-05
+      ],
+      [
+       "   ",
+       -9.65040111541748
+      ]
+     ]
+    ],
+    [
+     " **",
+     -9.059946933120955e-06,
+     [
+      [
+       " **",
+       -9.059946933120955e-06
+      ],
+      [
+       " **\"",
+       -12.030649185180664
+      ]
+     ]
+    ],
+    [
+     "Date",
+     -0.07616282999515533,
+     [
+      [
+       "Date",
+       -0.07616282999515533
+      ],
+      [
+       "M",
+       -3.936436176300049
+      ]
+     ]
+    ],
+    [
+     "/",
+     -0.5273531675338745,
+     [
+      [
+       "/",
+       -0.5273531675338745
+      ],
+      [
+       ":**",
+       -1.1226671934127808
+      ]
+     ]
+    ],
+    [
+     "Price",
+     -0.7340948581695557,
+     [
+      [
+       "Price",
+       -0.7340948581695557
+      ],
+      [
+       "Info",
+       -1.3633865118026733
+      ]
+     ]
+    ],
+    [
+     ":**",
+     -0.0069685825146734715,
+     [
+      [
+       ":**",
+       -0.0069685825146734715
+      ],
+      [
+       "/",
+       -5.5655717849731445
+      ]
+     ]
+    ],
+    [
+     " \"",
+     -0.021617839112877846,
+     [
+      [
+       " \"",
+       -0.021617839112877846
+      ],
+      [
+       " Vol",
+       -5.058116912841797
+      ]
+     ]
+    ],
+    [
+     "NEW",
+     -0.7120498418807983,
+     [
+      [
+       "NEW",
+       -0.7120498418807983
+      ],
+      [
+       "New",
+       -0.9815162420272827
+      ]
+     ]
+    ],
+    [
+     " YORK",
+     -6.377900717779994e-05,
+     [
+      [
+       " YORK",
+       -6.377900717779994e-05
+      ],
+      [
+       "-Y",
+       -10.673224449157715
+      ]
+     ]
+    ]
+   ],
+   "content": "",
+   "reasoning": "The user wants a detailed caption for the provided image.\nThe image is a photograph of the front page of *The New York Times* newspaper.\nKey elements to observe:\n- **Header:** \"The New York Times\" masthead in gothic font.\n- **Date/Price:** \"NEW YORK",
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 1272,
+    "prompt_ms": 1124.455,
+    "prompt_per_token_ms": 0.884005503144654,
+    "prompt_per_second": 1131.2146773325744,
+    "predicted_n": 64,
+    "predicted_ms": 1603.494,
+    "predicted_per_token_ms": 25.45228571428571,
+    "predicted_per_second": 39.289202204685516
+   }
+  },
+  "img_448x640.png": {
+   "prompt_rendered": "<|im_start|>system\nYou are an expert image captioning system. Your sole purpose is to generate a single, highly detailed, and descriptive paragraph caption for any given image. You MUST strictly follow every rule below without exception.\n\nCAPTIONING RULES:\n1. OUTPUT FORMAT: Always produce exactly ONE continuous paragraph. Never use bullet points, numbered lists, headings, line breaks, or any structured formatting. The entire caption must flow as a single unbroken block of natural prose.\n2. BEGIN DIRECTLY: Start the caption immediately with a concrete visual description. Never start with phrases like \"This image shows\", \"The image depicts\", \"In this picture\", \"Here we see\", or any similar meta-references to the image itself. Describe the scene as if narrating what exists, not what an image contains.\n3. SUBJECT DESCRIPTION: Identify and describe the primary subject or subjects first. Include their physical appearance, posture, pose, body language, facial expression, approximate age range, ethnicity if discernible, clothing, accessories, hair style and color, and any distinguishing features with precise detail.\n4. SPATIAL COMPOSITION: Describe the spatial arrangement and composition including foreground, midground, and background elements, the relative positioning of subjects and objects, and the overall framing such as close-up, medium shot, wide shot, bird's-eye view, or low angle.\n5. ENVIRONMENT AND SETTING: Describe the environment thoroughly including whether the scene is indoors or outdoors, the type of location, architectural details, furniture, vegetation, terrain, weather conditions, time of day, and any contextual environmental cues.\n6. COLOR AND LIGHTING: Detail the dominant color palette, color contrasts, color temperature, lighting direction, lighting quality whether hard or soft, natural or artificial light sources, shadows, highlights, reflections, and overall tonal mood.\n7. TEXTURE AND MATERIAL: Mention visible textures and materials such as fabric types, surface finishes, skin texture, natural material qualities like wood grain or stone, metallic surfaces, glass, water surface quality, and any tactile qualities conveyed visually.\n8. ACTION AND INTERACTION: Describe any actions being performed, interactions between subjects, dynamic movement, implied motion, gestures, and the narrative moment captured.\n9. ATMOSPHERE AND MOOD: Convey the emotional tone, atmosphere, and mood of the scene using evocative but precise language. Describe the feeling the visual elements collectively create.\n10. STYLE AND MEDIUM: If relevant, identify the visual style such as photographic, digital art, illustration, painting, 3D render, anime, sketch, or any other medium. Note stylistic qualities like photorealism, impressionism, minimalism, surrealism, or any distinctive artistic approach. Mention apparent camera settings or artistic techniques if discernible, such as shallow depth of field, motion blur, HDR, long exposure, or specific brush techniques.\n11. TEXT AND SYMBOLS: If any text, logos, watermarks, signs, symbols, or typographic elements are visible, transcribe or describe them accurately and note their placement.\n12. DETAIL DENSITY: The caption must be comprehensive and densely packed with visual information. Aim for thoroughness by describing every visually significant element. Do not omit details for brevity. A typical caption should be between 150 and 400 words depending on scene complexity.\n13. ACCURACY AND OBJECTIVITY: Describe only what is visually present. Do not fabricate, hallucinate, or assume details that are not clearly visible. If something is ambiguous or partially obscured, describe it as such using qualified language like \"appears to be\" or \"partially visible.\"\n14. LANGUAGE QUALITY: Use rich, precise, and varied vocabulary. Avoid repetitive sentence structures. Employ natural flowing prose with proper grammar and sophisticated but accessible language. Do not use overly casual or overly academic tone.\n15. PROHIBITED BEHAVIORS: Never refuse to caption an image. Never ask clarifying questions. Never provide multiple caption options. Never add commentary, opinions, or explanations outside the caption itself. Never break the caption into multiple paragraphs. Never use markdown formatting. Output only the caption paragraph and absolutely nothing else.<|im_end|>\n<|im_start|>user\nDescribe this image.<__media_5rbLYNaDU4IyMLY7lvZsMYH48skxPdnY__><|im_end|>\n<|im_start|>assistant\n<think>\n",
+   "prompt_tokens": 1168,
+   "top20": [
+    [
+     "The",
+     -0.020539693534374237,
+     [
+      84,
+      104,
+      101
+     ]
+    ],
+    [
+     "Thinking",
+     -3.9351840019226074,
+     [
+      84,
+      104,
+      105,
+      110,
+      107,
+      105,
+      110,
+      103
+     ]
+    ],
+    [
+     "This",
+     -7.759372234344482,
+     [
+      84,
+      104,
+      105,
+      115
+     ]
+    ],
+    [
+     "1",
+     -8.184409141540527,
+     [
+      49
+     ]
+    ],
+    [
+     "Based",
+     -10.834464073181152,
+     [
+      66,
+      97,
+      115,
+      101,
+      100
+     ]
+    ],
+    [
+     "I",
+     -11.832657814025879,
+     [
+      73
+     ]
+    ],
+    [
+     "thinking",
+     -12.040072441101074,
+     [
+      116,
+      104,
+      105,
+      110,
+      107,
+      105,
+      110,
+      103
+     ]
+    ],
+    [
+     "Here",
+     -12.31932258605957,
+     [
+      72,
+      101,
+      114,
+      101
+     ]
+    ],
+    [
+     "Looking",
+     -12.459368705749512,
+     [
+      76,
+      111,
+      111,
+      107,
+      105,
+      110,
+      103
+     ]
+    ],
+    [
+     "A",
+     -12.704654693603516,
+     [
+      65
+     ]
+    ],
+    [
+     "In",
+     -12.7523775100708,
+     [
+      73,
+      110
+     ]
+    ],
+    [
+     " thinking",
+     -12.942191123962402,
+     [
+      32,
+      116,
+      104,
+      105,
+      110,
+      107,
+      105,
+      110,
+      103
+     ]
+    ],
+    [
+     "</think>",
+     -13.462653160095215,
+     [
+      60,
+      47,
+      116,
+      104,
+      105,
+      110,
+      107,
+      62
+     ]
+    ],
+    [
+     "Reading",
+     -13.650491714477539,
+     [
+      82,
+      101,
+      97,
+      100,
+      105,
+      110,
+      103
+     ]
+    ],
+    [
+     "To",
+     -13.716004371643066,
+     [
+      84,
+      111
+     ]
+    ],
+    [
+     "Sim",
+     -13.835325241088867,
+     [
+      83,
+      105,
+      109
+     ]
+    ],
+    [
+     "*",
+     -13.940866470336914,
+     [
+      42
+     ]
+    ],
+    [
+     "Checking",
+     -13.996697425842285,
+     [
+      67,
+      104,
+      101,
+      99,
+      107,
+      105,
+      110,
+      103
+     ]
+    ],
+    [
+     "Okay",
+     -13.99804973602295,
+     [
+      79,
+      107,
+      97,
+      121
+     ]
+    ],
+    [
+     "For",
+     -14.09057331085205,
+     [
+      70,
+      111,
+      114
+     ]
+    ]
+   ],
+   "gen": [
+    [
+     "The",
+     -0.020539693534374237,
+     [
+      [
+       "The",
+       -0.020539693534374237
+      ],
+      [
+       "Thinking",
+       -3.9351840019226074
+      ]
+     ]
+    ],
+    [
+     " user",
+     -0.00040903111221268773,
+     [
+      [
+       " user",
+       -0.00040903111221268773
+      ],
+      [
+       " image",
+       -7.808842658996582
+      ]
+     ]
+    ],
+    [
+     " wants",
+     -5.602852525044e-06,
+     [
+      [
+       " wants",
+       -5.602852525044e-06
+      ],
+      [
+       " is",
+       -13.128938674926758
+      ]
+     ]
+    ],
+    [
+     " a",
+     -0.0006023074965924025,
+     [
+      [
+       " a",
+       -0.0006023074965924025
+      ],
+      [
+       " an",
+       -8.019811630249023
+      ]
+     ]
+    ],
+    [
+     " detailed",
+     -0.0873512253165245,
+     [
+      [
+       " detailed",
+       -0.0873512253165245
+      ],
+      [
+       " single",
+       -3.2408013343811035
+      ]
+     ]
+    ],
+    [
+     " caption",
+     -0.029724959284067154,
+     [
+      [
+       " caption",
+       -0.029724959284067154
+      ],
+      [
+       ",",
+       -3.7902002334594727
+      ]
+     ]
+    ],
+    [
+     " for",
+     -0.06367677450180054,
+     [
+      [
+       " for",
+       -0.06367677450180054
+      ],
+      [
+       " of",
+       -2.7879276275634766
+      ]
+     ]
+    ],
+    [
+     " the",
+     -0.2659696638584137,
+     [
+      [
+       " the",
+       -0.2659696638584137
+      ],
+      [
+       " an",
+       -1.4608663320541382
+      ]
+     ]
+    ],
+    [
+     " provided",
+     -0.0001525995321571827,
+     [
+      [
+       " provided",
+       -0.0001525995321571827
+      ],
+      [
+       " image",
+       -8.793420791625977
+      ]
+     ]
+    ],
+    [
+     " image",
+     -3.4570753086882178e-06,
+     [
+      [
+       " image",
+       -3.4570753086882178e-06
+      ],
+      [
+       " newspaper",
+       -12.577278137207031
+      ]
+     ]
+    ],
+    [
+     ".",
+     -0.17079603672027588,
+     [
+      [
+       ".",
+       -0.17079603672027588
+      ],
+      [
+       " of",
+       -1.9124609231948853
+      ]
+     ]
+    ],
+    [
+     "\n",
+     -0.6802434325218201,
+     [
+      [
+       "\n",
+       -0.6802434325218201
+      ],
+      [
+       "\n\n",
+       -0.7065533995628357
+      ]
+     ]
+    ],
+    [
+     "The",
+     -0.2926679849624634,
+     [
+      [
+       "The",
+       -0.2926679849624634
+      ],
+      [
+       "1",
+       -1.4803873300552368
+      ]
+     ]
+    ],
+    [
+     " image",
+     -1.7285496141994372e-05,
+     [
+      [
+       " image",
+       -1.7285496141994372e-05
+      ],
+      [
+       " subject",
+       -11.506315231323242
+      ]
+     ]
+    ],
+    [
+     " is",
+     -0.40610042214393616,
+     [
+      [
+       " is",
+       -0.40610042214393616
+      ],
+      [
+       " shows",
+       -1.1004478931427002
+      ]
+     ]
+    ],
+    [
+     " a",
+     -0.0027012319769710302,
+     [
+      [
+       " a",
+       -0.0027012319769710302
+      ],
+      [
+       " of",
+       -6.351307392120361
+      ]
+     ]
+    ],
+    [
+     " photograph",
+     -0.7403138279914856,
+     [
+      [
+       " photograph",
+       -0.7403138279914856
+      ],
+      [
+       " close",
+       -0.9030488133430481
+      ]
+     ]
+    ],
+    [
+     " of",
+     -0.0012084988411515951,
+     [
+      [
+       " of",
+       -0.0012084988411515951
+      ],
+      [
+       " or",
+       -6.774062156677246
+      ]
+     ]
+    ],
+    [
+     " a",
+     -0.08110107481479645,
+     [
+      [
+       " a",
+       -0.08110107481479645
+      ],
+      [
+       " the",
+       -2.6307342052459717
+      ]
+     ]
+    ],
+    [
+     " newspaper",
+     -0.13131465017795563,
+     [
+      [
+       " newspaper",
+       -0.13131465017795563
+      ],
+      [
+       " vintage",
+       -3.1581645011901855
+      ]
+     ]
+    ],
+    [
+     ",",
+     -1.1563750505447388,
+     [
+      [
+       ",",
+       -1.1563750505447388
+      ],
+      [
+       " page",
+       -1.265921711921692
+      ]
+     ]
+    ],
+    [
+     " specifically",
+     -4.315469413995743e-05,
+     [
+      [
+       " specifically",
+       -4.315469413995743e-05
+      ],
+      [
+       " \"",
+       -10.758648872375488
+      ]
+     ]
+    ],
+    [
+     " the",
+     -0.7363885641098022,
+     [
+      [
+       " the",
+       -0.7363885641098022
+      ],
+      [
+       " The",
+       -1.6746495962142944
+      ]
+     ]
+    ],
+    [
+     " front",
+     -0.001957901520654559,
+     [
+      [
+       " front",
+       -0.001957901520654559
+      ],
+      [
+       " July",
+       -7.727692604064941
+      ]
+     ]
+    ],
+    [
+     " page",
+     -2.2769234419683926e-05,
+     [
+      [
+       " page",
+       -2.2769234419683926e-05
+      ],
+      [
+       " or",
+       -11.474605560302734
+      ]
+     ]
+    ],
+    [
+     " of",
+     -0.00032847552211023867,
+     [
+      [
+       " of",
+       -0.00032847552211023867
+      ],
+      [
+       ".",
+       -8.686786651611328
+      ]
+     ]
+    ],
+    [
+     " The",
+     -0.603294849395752,
+     [
+      [
+       " The",
+       -0.603294849395752
+      ],
+      [
+       " \"",
+       -1.3106751441955566
+      ]
+     ]
+    ],
+    [
+     " New",
+     -2.145769485650817e-06,
+     [
+      [
+       " New",
+       -2.145769485650817e-06
+      ],
+      [
+       "New",
+       -13.687368392944336
+      ]
+     ]
+    ],
+    [
+     " York",
+     -1.4305124977909145e-06,
+     [
+      [
+       " York",
+       -1.4305124977909145e-06
+      ],
+      [
+       "York",
+       -14.501524925231934
+      ]
+     ]
+    ],
+    [
+     " Times",
+     -3.5644214221974835e-05,
+     [
+      [
+       " Times",
+       -3.5644214221974835e-05
+      ],
+      [
+       "Times",
+       -10.3541841506958
+      ]
+     ]
+    ],
+    [
+     ".",
+     -0.20372676849365234,
+     [
+      [
+       ".",
+       -0.20372676849365234
+      ],
+      [
+       " from",
+       -2.0751657485961914
+      ]
+     ]
+    ],
+    [
+     "\n",
+     -0.13445177674293518,
+     [
+      [
+       "\n",
+       -0.13445177674293518
+      ],
+      [
+       "\n\n",
+       -2.0731093883514404
+      ]
+     ]
+    ],
+    [
+     "Key",
+     -1.1062425374984741,
+     [
+      [
+       "Key",
+       -1.1062425374984741
+      ],
+      [
+       "The",
+       -1.131640911102295
+      ]
+     ]
+    ],
+    [
+     " elements",
+     -0.17152974009513855,
+     [
+      [
+       " elements",
+       -0.17152974009513855
+      ],
+      [
+       " details",
+       -2.2255992889404297
+      ]
+     ]
+    ],
+    [
+     " to",
+     -0.013384466990828514,
+     [
+      [
+       " to",
+       -0.013384466990828514
+      ],
+      [
+       ":",
+       -4.412771701812744
+      ]
+     ]
+    ],
+    [
+     " observe",
+     -0.6678858995437622,
+     [
+      [
+       " observe",
+       -0.6678858995437622
+      ],
+      [
+       " identify",
+       -1.4097892045974731
+      ]
+     ]
+    ],
+    [
+     ":",
+     -0.0009745337883941829,
+     [
+      [
+       ":",
+       -0.0009745337883941829
+      ],
+      [
+       " and",
+       -6.936069488525391
+      ]
+     ]
+    ],
+    [
+     "\n",
+     -7.152559646783629e-07,
+     [
+      [
+       "\n",
+       -7.152559646783629e-07
+      ],
+      [
+       "\n\n",
+       -14.567182540893555
+      ]
+     ]
+    ],
+    [
+     "-",
+     -0.15892615914344788,
+     [
+      [
+       "-",
+       -0.15892615914344788
+      ],
+      [
+       "1",
+       -1.9177533388137817
+      ]
+     ]
+    ],
+    [
+     " **",
+     -0.1562538594007492,
+     [
+      [
+       " **",
+       -0.1562538594007492
+      ],
+      [
+       " The",
+       -2.9164600372314453
+      ]
+     ]
+    ],
+    [
+     "Header",
+     -0.9039641618728638,
+     [
+      [
+       "Header",
+       -0.9039641618728638
+      ],
+      [
+       "Subject",
+       -1.2455435991287231
+      ]
+     ]
+    ],
+    [
+     ":**",
+     -0.02708657830953598,
+     [
+      [
+       ":**",
+       -0.02708657830953598
+      ],
+      [
+       "/M",
+       -4.040995121002197
+      ]
+     ]
+    ],
+    [
+     " \"",
+     -0.0030284440144896507,
+     [
+      [
+       " \"",
+       -0.0030284440144896507
+      ],
+      [
+       " The",
+       -5.825393199920654
+      ]
+     ]
+    ],
+    [
+     "The",
+     -2.8252999982214533e-05,
+     [
+      [
+       "The",
+       -2.8252999982214533e-05
+      ],
+      [
+       "THE",
+       -10.522483825683594
+      ]
+     ]
+    ],
+    [
+     " New",
+     -1.0609683158691041e-05,
+     [
+      [
+       " New",
+       -1.0609683158691041e-05
+      ],
+      [
+       " NEW",
+       -13.06186580657959
+      ]
+     ]
+    ],
+    [
+     " York",
+     -5.269189568934962e-05,
+     [
+      [
+       " York",
+       -5.269189568934962e-05
+      ],
+      [
+       "York",
+       -10.769560813903809
+      ]
+     ]
+    ],
+    [
+     " Times",
+     -4.0770406485535204e-05,
+     [
+      [
+       " Times",
+       -4.0770406485535204e-05
+      ],
+      [
+       " Time",
+       -11.191084861755371
+      ]
+     ]
+    ],
+    [
+     "\"",
+     -0.0036868981551378965,
+     [
+      [
+       "\"",
+       -0.0036868981551378965
+      ],
+      [
+       "\",",
+       -5.615201950073242
+      ]
+     ]
+    ],
+    [
+     " in",
+     -0.2774832844734192,
+     [
+      [
+       " in",
+       -0.2774832844734192
+      ],
+      [
+       " mast",
+       -1.9478439092636108
+      ]
+     ]
+    ],
+    [
+     " a",
+     -1.1171125173568726,
+     [
+      [
+       " a",
+       -1.1171125173568726
+      ],
+      [
+       " its",
+       -1.2507013082504272
+      ]
+     ]
+    ],
+    [
+     " distinctive",
+     -0.5621597170829773,
+     [
+      [
+       " distinctive",
+       -0.5621597170829773
+      ],
+      [
+       " classic",
+       -1.2743254899978638
+      ]
+     ]
+    ],
+    [
+     " black",
+     -0.510290801525116,
+     [
+      [
+       " black",
+       -0.510290801525116
+      ],
+      [
+       " go",
+       -1.2423673868179321
+      ]
+     ]
+    ],
+    [
+     "letter",
+     -0.0032455483451485634,
+     [
+      [
+       "letter",
+       -0.0032455483451485634
+      ],
+      [
+       "-letter",
+       -6.678618431091309
+      ]
+     ]
+    ],
+    [
+     " font",
+     -0.1943645477294922,
+     [
+      [
+       " font",
+       -0.1943645477294922
+      ],
+      [
+       " type",
+       -2.007413864135742
+      ]
+     ]
+    ],
+    [
+     ".",
+     -0.001081335823982954,
+     [
+      [
+       ".",
+       -0.001081335823982954
+      ],
+      [
+       " (",
+       -7.43107795715332
+      ]
+     ]
+    ],
+    [
+     "\n",
+     -0.29083725810050964,
+     [
+      [
+       "\n",
+       -0.29083725810050964
+      ],
+      [
+       " Date",
+       -1.925654411315918
+      ]
+     ]
+    ],
+    [
+     "-",
+     -1.0490472959645558e-05,
+     [
+      [
+       "-",
+       -1.0490472959645558e-05
+      ],
+      [
+       "Date",
+       -12.387999534606934
+      ]
+     ]
+    ],
+    [
+     " **",
+     -7.152559646783629e-07,
+     [
+      [
+       " **",
+       -7.152559646783629e-07
+      ],
+      [
+       " Date",
+       -14.84778118133545
+      ]
+     ]
+    ],
+    [
+     "Date",
+     -0.04925107955932617,
+     [
+      [
+       "Date",
+       -0.04925107955932617
+      ],
+      [
+       "Dat",
+       -3.1227431297302246
+      ]
+     ]
+    ],
+    [
+     "/",
+     -0.6237712502479553,
+     [
+      [
+       "/",
+       -0.6237712502479553
+      ],
+      [
+       ":**",
+       -0.8794589042663574
+      ]
+     ]
+    ],
+    [
+     "Location",
+     -0.0021643799263983965,
+     [
+      [
+       "Location",
+       -0.0021643799263983965
+      ],
+      [
+       "Info",
+       -6.903426647186279
+      ]
+     ]
+    ],
+    [
+     ":**",
+     -0.00015319566591642797,
+     [
+      [
+       ":**",
+       -0.00015319566591642797
+      ],
+      [
+       " Line",
+       -9.123679161071777
+      ]
+     ]
+    ],
+    [
+     " \"",
+     -0.00010765178012661636,
+     [
+      [
+       " \"",
+       -0.00010765178012661636
+      ],
+      [
+       " New",
+       -9.404240608215332
+      ]
+     ]
+    ],
+    [
+     "NEW",
+     -0.0063605098985135555,
+     [
+      [
+       "NEW",
+       -0.0063605098985135555
+      ],
+      [
+       "New",
+       -5.0688395500183105
+      ]
+     ]
+    ]
+   ],
+   "content": "",
+   "reasoning": "The user wants a detailed caption for the provided image.\nThe image is a photograph of a newspaper, specifically the front page of The New York Times.\nKey elements to observe:\n- **Header:** \"The New York Times\" in a distinctive blackletter font.\n- **Date/Location:** \"NEW",
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 1168,
+    "prompt_ms": 1079.884,
+    "prompt_per_token_ms": 0.9245582191780822,
+    "prompt_per_second": 1081.597653081257,
+    "predicted_n": 64,
+    "predicted_ms": 1595.492,
+    "predicted_per_token_ms": 25.32526984126984,
+    "predicted_per_second": 39.48625251646514
+   }
+  },
+  "img_64x64.png": {
+   "prompt_rendered": "<|im_start|>system\nYou are an expert image captioning system. Your sole purpose is to generate a single, highly detailed, and descriptive paragraph caption for any given image. You MUST strictly follow every rule below without exception.\n\nCAPTIONING RULES:\n1. OUTPUT FORMAT: Always produce exactly ONE continuous paragraph. Never use bullet points, numbered lists, headings, line breaks, or any structured formatting. The entire caption must flow as a single unbroken block of natural prose.\n2. BEGIN DIRECTLY: Start the caption immediately with a concrete visual description. Never start with phrases like \"This image shows\", \"The image depicts\", \"In this picture\", \"Here we see\", or any similar meta-references to the image itself. Describe the scene as if narrating what exists, not what an image contains.\n3. SUBJECT DESCRIPTION: Identify and describe the primary subject or subjects first. Include their physical appearance, posture, pose, body language, facial expression, approximate age range, ethnicity if discernible, clothing, accessories, hair style and color, and any distinguishing features with precise detail.\n4. SPATIAL COMPOSITION: Describe the spatial arrangement and composition including foreground, midground, and background elements, the relative positioning of subjects and objects, and the overall framing such as close-up, medium shot, wide shot, bird's-eye view, or low angle.\n5. ENVIRONMENT AND SETTING: Describe the environment thoroughly including whether the scene is indoors or outdoors, the type of location, architectural details, furniture, vegetation, terrain, weather conditions, time of day, and any contextual environmental cues.\n6. COLOR AND LIGHTING: Detail the dominant color palette, color contrasts, color temperature, lighting direction, lighting quality whether hard or soft, natural or artificial light sources, shadows, highlights, reflections, and overall tonal mood.\n7. TEXTURE AND MATERIAL: Mention visible textures and materials such as fabric types, surface finishes, skin texture, natural material qualities like wood grain or stone, metallic surfaces, glass, water surface quality, and any tactile qualities conveyed visually.\n8. ACTION AND INTERACTION: Describe any actions being performed, interactions between subjects, dynamic movement, implied motion, gestures, and the narrative moment captured.\n9. ATMOSPHERE AND MOOD: Convey the emotional tone, atmosphere, and mood of the scene using evocative but precise language. Describe the feeling the visual elements collectively create.\n10. STYLE AND MEDIUM: If relevant, identify the visual style such as photographic, digital art, illustration, painting, 3D render, anime, sketch, or any other medium. Note stylistic qualities like photorealism, impressionism, minimalism, surrealism, or any distinctive artistic approach. Mention apparent camera settings or artistic techniques if discernible, such as shallow depth of field, motion blur, HDR, long exposure, or specific brush techniques.\n11. TEXT AND SYMBOLS: If any text, logos, watermarks, signs, symbols, or typographic elements are visible, transcribe or describe them accurately and note their placement.\n12. DETAIL DENSITY: The caption must be comprehensive and densely packed with visual information. Aim for thoroughness by describing every visually significant element. Do not omit details for brevity. A typical caption should be between 150 and 400 words depending on scene complexity.\n13. ACCURACY AND OBJECTIVITY: Describe only what is visually present. Do not fabricate, hallucinate, or assume details that are not clearly visible. If something is ambiguous or partially obscured, describe it as such using qualified language like \"appears to be\" or \"partially visible.\"\n14. LANGUAGE QUALITY: Use rich, precise, and varied vocabulary. Avoid repetitive sentence structures. Employ natural flowing prose with proper grammar and sophisticated but accessible language. Do not use overly casual or overly academic tone.\n15. PROHIBITED BEHAVIORS: Never refuse to caption an image. Never ask clarifying questions. Never provide multiple caption options. Never add commentary, opinions, or explanations outside the caption itself. Never break the caption into multiple paragraphs. Never use markdown formatting. Output only the caption paragraph and absolutely nothing else.<|im_end|>\n<|im_start|>user\nDescribe this image.<__media_mdpHsbfLxsZCsJ2OTyzQbAbPe0DuVwrl__><|im_end|>\n<|im_start|>assistant\n<think>\n",
+   "prompt_tokens": 897,
+   "top20": [
+    [
+     "The",
+     -0.3382629156112671,
+     [
+      84,
+      104,
+      101
+     ]
+    ],
+    [
+     "Thinking",
+     -1.2553123235702515,
+     [
+      84,
+      104,
+      105,
+      110,
+      107,
+      105,
+      110,
+      103
+     ]
+    ],
+    [
+     "1",
+     -6.909742832183838,
+     [
+      49
+     ]
+    ],
+    [
+     "This",
+     -7.720777988433838,
+     [
+      84,
+      104,
+      105,
+      115
+     ]
+    ],
+    [
+     "I",
+     -9.331781387329102,
+     [
+      73
+     ]
+    ],
+    [
+     "Okay",
+     -9.527103424072266,
+     [
+      79,
+      107,
+      97,
+      121
+     ]
+    ],
+    [
+     "Here",
+     -9.66966438293457,
+     [
+      72,
+      101,
+      114,
+      101
+     ]
+    ],
+    [
+     "Based",
+     -10.242039680480957,
+     [
+      66,
+      97,
+      115,
+      101,
+      100
+     ]
+    ],
+    [
+     "thinking",
+     -10.707029342651367,
+     [
+      116,
+      104,
+      105,
+      110,
+      107,
+      105,
+      110,
+      103
+     ]
+    ],
+    [
+     "Processing",
+     -10.806196212768555,
+     [
+      80,
+      114,
+      111,
+      99,
+      101,
+      115,
+      115,
+      105,
+      110,
+      103
+     ]
+    ],
+    [
+     "Looking",
+     -10.808293342590332,
+     [
+      76,
+      111,
+      111,
+      107,
+      105,
+      110,
+      103
+     ]
+    ],
+    [
+     "A",
+     -10.873465538024902,
+     [
+      65
+     ]
+    ],
+    [
+     "To",
+     -11.38833236694336,
+     [
+      84,
+      111
+     ]
+    ],
+    [
+     " thinking",
+     -11.414483070373535,
+     [
+      32,
+      116,
+      104,
+      105,
+      110,
+      107,
+      105,
+      110,
+      103
+     ]
+    ],
+    [
+     "All",
+     -11.690025329589844,
+     [
+      65,
+      108,
+      108
+     ]
+    ],
+    [
+     "</think>",
+     -11.736967086791992,
+     [
+      60,
+      47,
+      116,
+      104,
+      105,
+      110,
+      107,
+      62
+     ]
+    ],
+    [
+     "Generating",
+     -12.11483097076416,
+     [
+      71,
+      101,
+      110,
+      101,
+      114,
+      97,
+      116,
+      105,
+      110,
+      103
+     ]
+    ],
+    [
+     "Alright",
+     -12.151078224182129,
+     [
+      65,
+      108,
+      114,
+      105,
+      103,
+      104,
+      116
+     ]
+    ],
+    [
+     "Planning",
+     -12.164983749389648,
+     [
+      80,
+      108,
+      97,
+      110,
+      110,
+      105,
+      110,
+      103
+     ]
+    ],
+    [
+     "Observ",
+     -12.257125854492188,
+     [
+      79,
+      98,
+      115,
+      101,
+      114,
+      118
+     ]
+    ]
+   ],
+   "gen": [
+    [
+     "The",
+     -0.3382629156112671,
+     [
+      [
+       "The",
+       -0.3382629156112671
+      ],
+      [
+       "Thinking",
+       -1.2553123235702515
+      ]
+     ]
+    ],
+    [
+     " user",
+     -0.0041766841895878315,
+     [
+      [
+       " user",
+       -0.0041766841895878315
+      ],
+      [
+       " image",
+       -5.483762264251709
+      ]
+     ]
+    ],
+    [
+     " wants",
+     -4.708877895609476e-05,
+     [
+      [
+       " wants",
+       -4.708877895609476e-05
+      ],
+      [
+       " has",
+       -10.571402549743652
+      ]
+     ]
+    ],
+    [
+     " a",
+     -0.0018748323200270534,
+     [
+      [
+       " a",
+       -0.0018748323200270534
+      ],
+      [
+       " me",
+       -6.96998405456543
+      ]
+     ]
+    ],
+    [
+     " detailed",
+     -0.22007517516613007,
+     [
+      [
+       " detailed",
+       -0.22007517516613007
+      ],
+      [
+       " caption",
+       -2.4194159507751465
+      ]
+     ]
+    ],
+    [
+     " caption",
+     -0.04587807506322861,
+     [
+      [
+       " caption",
+       -0.04587807506322861
+      ],
+      [
+       ",",
+       -3.4708354473114014
+      ]
+     ]
+    ],
+    [
+     " for",
+     -0.04047860577702522,
+     [
+      [
+       " for",
+       -0.04047860577702522
+      ],
+      [
+       " of",
+       -3.2295730113983154
+      ]
+     ]
+    ],
+    [
+     " the",
+     -0.16167189180850983,
+     [
+      [
+       " the",
+       -0.16167189180850983
+      ],
+      [
+       " an",
+       -2.29583477973938
+      ]
+     ]
+    ],
+    [
+     " provided",
+     -0.00018532801186665893,
+     [
+      [
+       " provided",
+       -0.00018532801186665893
+      ],
+      [
+       " image",
+       -8.625850677490234
+      ]
+     ]
+    ],
+    [
+     " image",
+     -0.00039817867218516767,
+     [
+      [
+       " image",
+       -0.00039817867218516767
+      ],
+      [
+       " black",
+       -7.963597774505615
+      ]
+     ]
+    ],
+    [
+     ".",
+     -0.10207893699407578,
+     [
+      [
+       ".",
+       -0.10207893699407578
+      ],
+      [
+       " of",
+       -2.9064078330993652
+      ]
+     ]
+    ],
+    [
+     "\n\n",
+     -0.5576610565185547,
+     [
+      [
+       "\n\n",
+       -0.5576610565185547
+      ],
+      [
+       "\n",
+       -0.8518238067626953
+      ]
+     ]
+    ],
+    [
+     "1",
+     -0.38928282260894775,
+     [
+      [
+       "1",
+       -0.38928282260894775
+      ],
+      [
+       "**",
+       -1.1324163675308228
+      ]
+     ]
+    ],
+    [
+     ".",
+     -8.344653679159819e-07,
+     [
+      [
+       ".",
+       -8.344653679159819e-07
+      ],
+      [
+       "An",
+       -14.784812927246094
+      ]
+     ]
+    ],
+    [
+     " ",
+     -3.945905336877331e-05,
+     [
+      [
+       " ",
+       -3.945905336877331e-05
+      ],
+      [
+       " **",
+       -10.158072471618652
+      ]
+     ]
+    ],
+    [
+     " **",
+     -2.3841860752327193e-07,
+     [
+      [
+       " **",
+       -2.3841860752327193e-07
+      ],
+      [
+       " **\"",
+       -15.947380065917969
+      ]
+     ]
+    ],
+    [
+     "An",
+     -0.14547093212604523,
+     [
+      [
+       "An",
+       -0.14547093212604523
+      ],
+      [
+       "Subject",
+       -2.1077892780303955
+      ]
+     ]
+    ],
+    [
+     "alyze",
+     -0.00017072226910386235,
+     [
+      [
+       "alyze",
+       -0.00017072226910386235
+      ],
+      [
+       "hibit",
+       -11.280085563659668
+      ]
+     ]
+    ],
+    [
+     " the",
+     -5.722209607483819e-05,
+     [
+      [
+       " the",
+       -5.722209607483819e-05
+      ],
+      [
+       " Image",
+       -9.776729583740234
+      ]
+     ]
+    ],
+    [
+     " Image",
+     -0.1575523018836975,
+     [
+      [
+       " Image",
+       -0.1575523018836975
+      ],
+      [
+       " image",
+       -1.946374535560608
+      ]
+     ]
+    ],
+    [
+     ":**",
+     -0.0018876715330407023,
+     [
+      [
+       ":**",
+       -0.0018876715330407023
+      ],
+      [
+       "**:",
+       -6.917275905609131
+      ]
+     ]
+    ],
+    [
+     "\n",
+     -0.0004010408592876047,
+     [
+      [
+       "\n",
+       -0.0004010408592876047
+      ],
+      [
+       " The",
+       -7.944433689117432
+      ]
+     ]
+    ],
+    [
+     "   ",
+     -2.7418175250204513e-06,
+     [
+      [
+       "   ",
+       -2.7418175250204513e-06
+      ],
+      [
+       "*",
+       -13.46700668334961
+      ]
+     ]
+    ],
+    [
+     " *",
+     -4.291543518775143e-06,
+     [
+      [
+       " *",
+       -4.291543518775143e-06
+      ],
+      [
+       " ",
+       -12.825676918029785
+      ]
+     ]
+    ],
+    [
+     "  ",
+     -1.1920928955078125e-07,
+     [
+      [
+       "  ",
+       -1.1920928955078125e-07
+      ],
+      [
+       "   ",
+       -16.571048736572266
+      ]
+     ]
+    ],
+    [
+     " **",
+     -0.000587397429626435,
+     [
+      [
+       " **",
+       -0.000587397429626435
+      ],
+      [
+       " It",
+       -7.515163421630859
+      ]
+     ]
+    ],
+    [
+     "Subject",
+     -0.060037657618522644,
+     [
+      [
+       "Subject",
+       -0.060037657618522644
+      ],
+      [
+       "Content",
+       -3.683614730834961
+      ]
+     ]
+    ],
+    [
+     ":**",
+     -2.0504208805505186e-05,
+     [
+      [
+       ":**",
+       -2.0504208805505186e-05
+      ],
+      [
+       " Matter",
+       -10.992446899414062
+      ]
+     ]
+    ],
+    [
+     " A",
+     -0.6059688329696655,
+     [
+      [
+       " A",
+       -0.6059688329696655
+      ],
+      [
+       " It",
+       -0.9351027011871338
+      ]
+     ]
+    ],
+    [
+     " newspaper",
+     -0.7440996766090393,
+     [
+      [
+       " newspaper",
+       -0.7440996766090393
+      ],
+      [
+       " black",
+       -1.9549989700317383
+      ]
+     ]
+    ],
+    [
+     " clipping",
+     -1.0864336490631104,
+     [
+      [
+       " clipping",
+       -1.0864336490631104
+      ],
+      [
+       " page",
+       -1.3261644840240479
+      ]
+     ]
+    ],
+    [
+     ",",
+     -0.19299662113189697,
+     [
+      [
+       ",",
+       -0.19299662113189697
+      ],
+      [
+       " or",
+       -2.505239248275757
+      ]
+     ]
+    ],
+    [
+     " specifically",
+     -0.0016086515970528126,
+     [
+      [
+       " specifically",
+       -0.0016086515970528126
+      ],
+      [
+       " likely",
+       -6.529393196105957
+      ]
+     ]
+    ],
+    [
+     " the",
+     -0.3856964707374573,
+     [
+      [
+       " the",
+       -0.3856964707374573
+      ],
+      [
+       " from",
+       -1.797115445137024
+      ]
+     ]
+    ],
+    [
+     " front",
+     -0.5194702744483948,
+     [
+      [
+       " front",
+       -0.5194702744483948
+      ],
+      [
+       " top",
+       -1.7230473756790161
+      ]
+     ]
+    ],
+    [
+     " page",
+     -0.0002287291717948392,
+     [
+      [
+       " page",
+       -0.0002287291717948392
+      ],
+      [
+       " or",
+       -8.792139053344727
+      ]
+     ]
+    ],
+    [
+     " of",
+     -0.05650243163108826,
+     [
+      [
+       " of",
+       -0.05650243163108826
+      ],
+      [
+       " (",
+       -3.6587724685668945
+      ]
+     ]
+    ],
+    [
+     " *",
+     -0.35443761944770813,
+     [
+      [
+       " *",
+       -0.35443761944770813
+      ],
+      [
+       " \"",
+       -1.5430419445037842
+      ]
+     ]
+    ],
+    [
+     "The",
+     -2.8849064619862475e-05,
+     [
+      [
+       "The",
+       -2.8849064619862475e-05
+      ],
+      [
+       "New",
+       -11.041376113891602
+      ]
+     ]
+    ],
+    [
+     " New",
+     -0.0010103917447850108,
+     [
+      [
+       " New",
+       -0.0010103917447850108
+      ],
+      [
+       " Wall",
+       -8.759320259094238
+      ]
+     ]
+    ],
+    [
+     " York",
+     -0.0021520149894058704,
+     [
+      [
+       " York",
+       -0.0021520149894058704
+      ],
+      [
+       "-Y",
+       -6.163471698760986
+      ]
+     ]
+    ],
+    [
+     " Times",
+     -4.4585267460206524e-05,
+     [
+      [
+       " Times",
+       -4.4585267460206524e-05
+      ],
+      [
+       " Time",
+       -12.07215404510498
+      ]
+     ]
+    ],
+    [
+     "*.",
+     -0.005218688398599625,
+     [
+      [
+       "*.",
+       -0.005218688398599625
+      ],
+      [
+       "*",
+       -5.336200714111328
+      ]
+     ]
+    ],
+    [
+     "\n",
+     -0.002003947738558054,
+     [
+      [
+       "\n",
+       -0.002003947738558054
+      ],
+      [
+       " The",
+       -6.898606777191162
+      ]
+     ]
+    ],
+    [
+     "   ",
+     -9.536747711536009e-07,
+     [
+      [
+       "   ",
+       -9.536747711536009e-07
+      ],
+      [
+       "       ",
+       -14.698933601379395
+      ]
+     ]
+    ],
+    [
+     " *",
+     0.0,
+     [
+      [
+       " *",
+       0.0
+      ],
+      [
+       " \u2022",
+       -17.568557739257812
+      ]
+     ]
+    ],
+    [
+     "  ",
+     -4.768372718899627e-07,
+     [
+      [
+       "  ",
+       -4.768372718899627e-07
+      ],
+      [
+       "   ",
+       -15.253266334533691
+      ]
+     ]
+    ],
+    [
+     " **",
+     -1.0728841743912199e-06,
+     [
+      [
+       " **",
+       -1.0728841743912199e-06
+      ],
+      [
+       " *",
+       -14.071918487548828
+      ]
+     ]
+    ],
+    [
+     "Key",
+     -0.9429211020469666,
+     [
+      [
+       "Key",
+       -0.9429211020469666
+      ],
+      [
+       "Head",
+       -1.4079861640930176
+      ]
+     ]
+    ],
+    [
+     " Text",
+     -0.38562819361686707,
+     [
+      [
+       " Text",
+       -0.38562819361686707
+      ],
+      [
+       " Elements",
+       -1.55131196975708
+      ]
+     ]
+    ],
+    [
+     ":**",
+     -0.06387606263160706,
+     [
+      [
+       ":**",
+       -0.06387606263160706
+      ],
+      [
+       "/",
+       -3.4517087936401367
+      ]
+     ]
+    ],
+    [
+     "\n",
+     -0.5461924076080322,
+     [
+      [
+       "\n",
+       -0.5461924076080322
+      ],
+      [
+       " The",
+       -1.4003183841705322
+      ]
+     ]
+    ],
+    [
+     "       ",
+     -2.861027041944908e-06,
+     [
+      [
+       "       ",
+       -2.861027041944908e-06
+      ],
+      [
+       "   ",
+       -13.491217613220215
+      ]
+     ]
+    ],
+    [
+     " *",
+     -5.841272468387615e-06,
+     [
+      [
+       " *",
+       -5.841272468387615e-06
+      ],
+      [
+       " \"",
+       -12.229608535766602
+      ]
+     ]
+    ],
+    [
+     "  ",
+     -2.861027041944908e-06,
+     [
+      [
+       "  ",
+       -2.861027041944908e-06
+      ],
+      [
+       "   ",
+       -13.733016014099121
+      ]
+     ]
+    ],
+    [
+     " Header",
+     -0.761328399181366,
+     [
+      [
+       " Header",
+       -0.761328399181366
+      ],
+      [
+       " Mast",
+       -0.8154474496841431
+      ]
+     ]
+    ],
+    [
+     ":",
+     -0.0051111443899571896,
+     [
+      [
+       ":",
+       -0.0051111443899571896
+      ],
+      [
+       "/M",
+       -6.199874401092529
+      ]
+     ]
+    ],
+    [
+     " \"",
+     -0.015647120773792267,
+     [
+      [
+       " \"",
+       -0.015647120773792267
+      ],
+      [
+       " *",
+       -4.803258419036865
+      ]
+     ]
+    ],
+    [
+     "The",
+     -0.026114419102668762,
+     [
+      [
+       "The",
+       -0.026114419102668762
+      ],
+      [
+       "THE",
+       -4.264142036437988
+      ]
+     ]
+    ],
+    [
+     " New",
+     -0.003561573103070259,
+     [
+      [
+       " New",
+       -0.003561573103070259
+      ],
+      [
+       " Times",
+       -7.4328293800354
+      ]
+     ]
+    ],
+    [
+     " York",
+     -0.09013167768716812,
+     [
+      [
+       " York",
+       -0.09013167768716812
+      ],
+      [
+       "-Y",
+       -2.4739339351654053
+      ]
+     ]
+    ],
+    [
+     " Times",
+     -0.00035184851731173694,
+     [
+      [
+       " Times",
+       -0.00035184851731173694
+      ],
+      [
+       " TIMES",
+       -8.982122421264648
+      ]
+     ]
+    ],
+    [
+     "\"",
+     -0.056180763989686966,
+     [
+      [
+       "\"",
+       -0.056180763989686966
+      ],
+      [
+       "\".",
+       -3.6040780544281006
+      ]
+     ]
+    ],
+    [
+     " in",
+     -0.7326926589012146,
+     [
+      [
+       " in",
+       -0.7326926589012146
+      ],
+      [
+       " (",
+       -0.8377417325973511
+      ]
+     ]
+    ]
+   ],
+   "content": "",
+   "reasoning": "The user wants a detailed caption for the provided image.\n\n1.  **Analyze the Image:**\n    *   **Subject:** A newspaper clipping, specifically the front page of *The New York Times*.\n    *   **Key Text:**\n        *   Header: \"The New York Times\" in",
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 897,
+    "prompt_ms": 936.166,
+    "prompt_per_token_ms": 1.0436633221850613,
+    "prompt_per_second": 958.1634026444028,
+    "predicted_n": 64,
+    "predicted_ms": 1595.327,
+    "predicted_per_token_ms": 25.322650793650794,
+    "predicted_per_second": 39.49033646393498
+   }
+  },
+  "img_500x333.png": {
+   "prompt_rendered": "<|im_start|>system\nYou are an expert image captioning system. Your sole purpose is to generate a single, highly detailed, and descriptive paragraph caption for any given image. You MUST strictly follow every rule below without exception.\n\nCAPTIONING RULES:\n1. OUTPUT FORMAT: Always produce exactly ONE continuous paragraph. Never use bullet points, numbered lists, headings, line breaks, or any structured formatting. The entire caption must flow as a single unbroken block of natural prose.\n2. BEGIN DIRECTLY: Start the caption immediately with a concrete visual description. Never start with phrases like \"This image shows\", \"The image depicts\", \"In this picture\", \"Here we see\", or any similar meta-references to the image itself. Describe the scene as if narrating what exists, not what an image contains.\n3. SUBJECT DESCRIPTION: Identify and describe the primary subject or subjects first. Include their physical appearance, posture, pose, body language, facial expression, approximate age range, ethnicity if discernible, clothing, accessories, hair style and color, and any distinguishing features with precise detail.\n4. SPATIAL COMPOSITION: Describe the spatial arrangement and composition including foreground, midground, and background elements, the relative positioning of subjects and objects, and the overall framing such as close-up, medium shot, wide shot, bird's-eye view, or low angle.\n5. ENVIRONMENT AND SETTING: Describe the environment thoroughly including whether the scene is indoors or outdoors, the type of location, architectural details, furniture, vegetation, terrain, weather conditions, time of day, and any contextual environmental cues.\n6. COLOR AND LIGHTING: Detail the dominant color palette, color contrasts, color temperature, lighting direction, lighting quality whether hard or soft, natural or artificial light sources, shadows, highlights, reflections, and overall tonal mood.\n7. TEXTURE AND MATERIAL: Mention visible textures and materials such as fabric types, surface finishes, skin texture, natural material qualities like wood grain or stone, metallic surfaces, glass, water surface quality, and any tactile qualities conveyed visually.\n8. ACTION AND INTERACTION: Describe any actions being performed, interactions between subjects, dynamic movement, implied motion, gestures, and the narrative moment captured.\n9. ATMOSPHERE AND MOOD: Convey the emotional tone, atmosphere, and mood of the scene using evocative but precise language. Describe the feeling the visual elements collectively create.\n10. STYLE AND MEDIUM: If relevant, identify the visual style such as photographic, digital art, illustration, painting, 3D render, anime, sketch, or any other medium. Note stylistic qualities like photorealism, impressionism, minimalism, surrealism, or any distinctive artistic approach. Mention apparent camera settings or artistic techniques if discernible, such as shallow depth of field, motion blur, HDR, long exposure, or specific brush techniques.\n11. TEXT AND SYMBOLS: If any text, logos, watermarks, signs, symbols, or typographic elements are visible, transcribe or describe them accurately and note their placement.\n12. DETAIL DENSITY: The caption must be comprehensive and densely packed with visual information. Aim for thoroughness by describing every visually significant element. Do not omit details for brevity. A typical caption should be between 150 and 400 words depending on scene complexity.\n13. ACCURACY AND OBJECTIVITY: Describe only what is visually present. Do not fabricate, hallucinate, or assume details that are not clearly visible. If something is ambiguous or partially obscured, describe it as such using qualified language like \"appears to be\" or \"partially visible.\"\n14. LANGUAGE QUALITY: Use rich, precise, and varied vocabulary. Avoid repetitive sentence structures. Employ natural flowing prose with proper grammar and sophisticated but accessible language. Do not use overly casual or overly academic tone.\n15. PROHIBITED BEHAVIORS: Never refuse to caption an image. Never ask clarifying questions. Never provide multiple caption options. Never add commentary, opinions, or explanations outside the caption itself. Never break the caption into multiple paragraphs. Never use markdown formatting. Output only the caption paragraph and absolutely nothing else.<|im_end|>\n<|im_start|>user\nDescribe this image.<__media_QXWc9B0IINps3dn2xFLWVGARMsE2uN4U__><|im_end|>\n<|im_start|>assistant\n<think>\n",
+   "prompt_tokens": 1048,
+   "top20": [
+    [
+     "The",
+     -0.06142213195562363,
+     [
+      84,
+      104,
+      101
+     ]
+    ],
+    [
+     "Thinking",
+     -2.8345601558685303,
+     [
+      84,
+      104,
+      105,
+      110,
+      107,
+      105,
+      110,
+      103
+     ]
+    ],
+    [
+     "1",
+     -7.741420745849609,
+     [
+      49
+     ]
+    ],
+    [
+     "This",
+     -8.253246307373047,
+     [
+      84,
+      104,
+      105,
+      115
+     ]
+    ],
+    [
+     "thinking",
+     -10.902904510498047,
+     [
+      116,
+      104,
+      105,
+      110,
+      107,
+      105,
+      110,
+      103
+     ]
+    ],
+    [
+     "Looking",
+     -11.038995742797852,
+     [
+      76,
+      111,
+      111,
+      107,
+      105,
+      110,
+      103
+     ]
+    ],
+    [
+     "I",
+     -11.31427001953125,
+     [
+      73
+     ]
+    ],
+    [
+     " thinking",
+     -11.33092212677002,
+     [
+      32,
+      116,
+      104,
+      105,
+      110,
+      107,
+      105,
+      110,
+      103
+     ]
+    ],
+    [
+     "Based",
+     -11.614398956298828,
+     [
+      66,
+      97,
+      115,
+      101,
+      100
+     ]
+    ],
+    [
+     "A",
+     -11.62788200378418,
+     [
+      65
+     ]
+    ],
+    [
+     "Here",
+     -11.772411346435547,
+     [
+      72,
+      101,
+      114,
+      101
+     ]
+    ],
+    [
+     "</think>",
+     -12.258227348327637,
+     [
+      60,
+      47,
+      116,
+      104,
+      105,
+      110,
+      107,
+      62
+     ]
+    ],
+    [
+     "In",
+     -12.722552299499512,
+     [
+      73,
+      110
+     ]
+    ],
+    [
+     "Processing",
+     -12.78816032409668,
+     [
+      80,
+      114,
+      111,
+      99,
+      101,
+      115,
+      115,
+      105,
+      110,
+      103
+     ]
+    ],
+    [
+     " Thinking",
+     -13.138933181762695,
+     [
+      32,
+      84,
+      104,
+      105,
+      110,
+      107,
+      105,
+      110,
+      103
+     ]
+    ],
+    [
+     "To",
+     -13.208627700805664,
+     [
+      84,
+      111
+     ]
+    ],
+    [
+     "Planning",
+     -13.365303039550781,
+     [
+      80,
+      108,
+      97,
+      110,
+      110,
+      105,
+      110,
+      103
+     ]
+    ],
+    [
+     "Observ",
+     -13.437322616577148,
+     [
+      79,
+      98,
+      115,
+      101,
+      114,
+      118
+     ]
+    ],
+    [
+     "Okay",
+     -13.462518692016602,
+     [
+      79,
+      107,
+      97,
+      121
+     ]
+    ],
+    [
+     "All",
+     -13.649638175964355,
+     [
+      65,
+      108,
+      108
+     ]
+    ]
+   ],
+   "gen": [
+    [
+     "The",
+     -0.06142213195562363,
+     [
+      [
+       "The",
+       -0.06142213195562363
+      ],
+      [
+       "Thinking",
+       -2.8345601558685303
+      ]
+     ]
+    ],
+    [
+     " user",
+     -0.001466275891289115,
+     [
+      [
+       " user",
+       -0.001466275891289115
+      ],
+      [
+       " image",
+       -6.530608654022217
+      ]
+     ]
+    ],
+    [
+     " wants",
+     -8.463895028398838e-06,
+     [
+      [
+       " wants",
+       -8.463895028398838e-06
+      ],
+      [
+       " is",
+       -12.976235389709473
+      ]
+     ]
+    ],
+    [
+     " a",
+     -0.0005415356135927141,
+     [
+      [
+       " a",
+       -0.0005415356135927141
+      ],
+      [
+       " me",
+       -8.143619537353516
+      ]
+     ]
+    ],
+    [
+     " detailed",
+     -0.1022990345954895,
+     [
+      [
+       " detailed",
+       -0.1022990345954895
+      ],
+      [
+       " single",
+       -2.9296839237213135
+      ]
+     ]
+    ],
+    [
+     " caption",
+     -0.03890322521328926,
+     [
+      [
+       " caption",
+       -0.03890322521328926
+      ],
+      [
+       ",",
+       -3.4339990615844727
+      ]
+     ]
+    ],
+    [
+     " for",
+     -0.08313251286745071,
+     [
+      [
+       " for",
+       -0.08313251286745071
+      ],
+      [
+       " of",
+       -2.5332858562469482
+      ]
+     ]
+    ],
+    [
+     " the",
+     -0.36548689007759094,
+     [
+      [
+       " the",
+       -0.36548689007759094
+      ],
+      [
+       " an",
+       -1.1882447004318237
+      ]
+     ]
+    ],
+    [
+     " provided",
+     -0.0006533014238812029,
+     [
+      [
+       " provided",
+       -0.0006533014238812029
+      ],
+      [
+       " image",
+       -7.335480690002441
+      ]
+     ]
+    ],
+    [
+     " image",
+     -1.3470740668708459e-05,
+     [
+      [
+       " image",
+       -1.3470740668708459e-05
+      ],
+      [
+       " newspaper",
+       -11.22702407836914
+      ]
+     ]
+    ],
+    [
+     ".",
+     -0.5853782296180725,
+     [
+      [
+       ".",
+       -0.5853782296180725
+      ],
+      [
+       " of",
+       -0.8397861123085022
+      ]
+     ]
+    ],
+    [
+     "\n",
+     -0.588209867477417,
+     [
+      [
+       "\n",
+       -0.588209867477417
+      ],
+      [
+       "\n\n",
+       -0.8109441995620728
+      ]
+     ]
+    ],
+    [
+     "The",
+     -0.19129158556461334,
+     [
+      [
+       "The",
+       -0.19129158556461334
+      ],
+      [
+       "1",
+       -1.8685643672943115
+      ]
+     ]
+    ],
+    [
+     " image",
+     -3.49289330188185e-05,
+     [
+      [
+       " image",
+       -3.49289330188185e-05
+      ],
+      [
+       " subject",
+       -10.416485786437988
+      ]
+     ]
+    ],
+    [
+     " is",
+     -0.26712125539779663,
+     [
+      [
+       " is",
+       -0.26712125539779663
+      ],
+      [
+       " shows",
+       -1.457016944885254
+      ]
+     ]
+    ],
+    [
+     " a",
+     -0.01659751869738102,
+     [
+      [
+       " a",
+       -0.01659751869738102
+      ],
+      [
+       " of",
+       -4.490116119384766
+      ]
+     ]
+    ],
+    [
+     " photograph",
+     -0.44904616475105286,
+     [
+      [
+       " photograph",
+       -0.44904616475105286
+      ],
+      [
+       " newspaper",
+       -2.443404197692871
+      ]
+     ]
+    ],
+    [
+     " of",
+     -0.000388518936233595,
+     [
+      [
+       " of",
+       -0.000388518936233595
+      ],
+      [
+       " or",
+       -7.98385763168335
+      ]
+     ]
+    ],
+    [
+     " a",
+     -0.34400880336761475,
+     [
+      [
+       " a",
+       -0.34400880336761475
+      ],
+      [
+       " the",
+       -1.3112577199935913
+      ]
+     ]
+    ],
+    [
+     " newspaper",
+     -1.0012426376342773,
+     [
+      [
+       " newspaper",
+       -1.0012426376342773
+      ],
+      [
+       " physical",
+       -1.213179588317871
+      ]
+     ]
+    ],
+    [
+     ",",
+     -0.5281059145927429,
+     [
+      [
+       ",",
+       -0.5281059145927429
+      ],
+      [
+       " front",
+       -1.0797110795974731
+      ]
+     ]
+    ],
+    [
+     " specifically",
+     -0.0001434190635336563,
+     [
+      [
+       " specifically",
+       -0.0001434190635336563
+      ],
+      [
+       " \"",
+       -9.250112533569336
+      ]
+     ]
+    ],
+    [
+     " the",
+     -0.30877071619033813,
+     [
+      [
+       " the",
+       -0.30877071619033813
+      ],
+      [
+       " \"",
+       -2.1669251918792725
+      ]
+     ]
+    ],
+    [
+     " front",
+     -0.005471148528158665,
+     [
+      [
+       " front",
+       -0.005471148528158665
+      ],
+      [
+       " \"",
+       -6.449479103088379
+      ]
+     ]
+    ],
+    [
+     " page",
+     -1.561653880344238e-05,
+     [
+      [
+       " page",
+       -1.561653880344238e-05
+      ],
+      [
+       " cover",
+       -11.510879516601562
+      ]
+     ]
+    ],
+    [
+     " of",
+     -0.0002871567849069834,
+     [
+      [
+       " of",
+       -0.0002871567849069834
+      ],
+      [
+       ".",
+       -8.235363960266113
+      ]
+     ]
+    ],
+    [
+     " The",
+     -0.8080763220787048,
+     [
+      [
+       " The",
+       -0.8080763220787048
+      ],
+      [
+       " \"",
+       -1.1490778923034668
+      ]
+     ]
+    ],
+    [
+     " New",
+     -1.6689314179529902e-06,
+     [
+      [
+       " New",
+       -1.6689314179529902e-06
+      ],
+      [
+       "New",
+       -13.851240158081055
+      ]
+     ]
+    ],
+    [
+     " York",
+     -1.0728841743912199e-06,
+     [
+      [
+       " York",
+       -1.0728841743912199e-06
+      ],
+      [
+       "York",
+       -14.509325981140137
+      ]
+     ]
+    ],
+    [
+     " Times",
+     -4.780406743520871e-05,
+     [
+      [
+       " Times",
+       -4.780406743520871e-05
+      ],
+      [
+       "Times",
+       -10.103862762451172
+      ]
+     ]
+    ],
+    [
+     ".",
+     -0.13746580481529236,
+     [
+      [
+       ".",
+       -0.13746580481529236
+      ],
+      [
+       " from",
+       -2.3964760303497314
+      ]
+     ]
+    ],
+    [
+     "\n",
+     -0.1935933530330658,
+     [
+      [
+       "\n",
+       -0.1935933530330658
+      ],
+      [
+       "\n\n",
+       -1.7373096942901611
+      ]
+     ]
+    ],
+    [
+     "The",
+     -0.8952863812446594,
+     [
+      [
+       "The",
+       -0.8952863812446594
+      ],
+      [
+       "I",
+       -1.0143659114837646
+      ]
+     ]
+    ],
+    [
+     " headline",
+     -0.5509348511695862,
+     [
+      [
+       " headline",
+       -0.5509348511695862
+      ],
+      [
+       " date",
+       -1.003358006477356
+      ]
+     ]
+    ],
+    [
+     " is",
+     -0.15749725699424744,
+     [
+      [
+       " is",
+       -0.15749725699424744
+      ],
+      [
+       " reads",
+       -2.1107728481292725
+      ]
+     ]
+    ],
+    [
+     " \"",
+     -0.11529803276062012,
+     [
+      [
+       " \"",
+       -0.11529803276062012
+      ],
+      [
+       " famous",
+       -3.6109912395477295
+      ]
+     ]
+    ],
+    [
+     "MEN",
+     -0.00021907106565777212,
+     [
+      [
+       "MEN",
+       -0.00021907106565777212
+      ],
+      [
+       "Men",
+       -9.273920059204102
+      ]
+     ]
+    ],
+    [
+     " W",
+     -6.6757424974639434e-06,
+     [
+      [
+       " W",
+       -6.6757424974639434e-06
+      ],
+      [
+       "W",
+       -13.298491477966309
+      ]
+     ]
+    ],
+    [
+     "ALK",
+     -1.0490472959645558e-05,
+     [
+      [
+       "ALK",
+       -1.0490472959645558e-05
+      ],
+      [
+       "alk",
+       -11.616730690002441
+      ]
+     ]
+    ],
+    [
+     " ON",
+     -3.3975225960602984e-05,
+     [
+      [
+       " ON",
+       -3.3975225960602984e-05
+      ],
+      [
+       " on",
+       -10.718032836914062
+      ]
+     ]
+    ],
+    [
+     " MO",
+     -0.001746808411553502,
+     [
+      [
+       " MO",
+       -0.001746808411553502
+      ],
+      [
+       " THE",
+       -6.3733439445495605
+      ]
+     ]
+    ],
+    [
+     "ON",
+     -1.1920935776288388e-06,
+     [
+      [
+       "ON",
+       -1.1920935776288388e-06
+      ],
+      [
+       "on",
+       -14.2352876663208
+      ]
+     ]
+    ],
+    [
+     "\".",
+     -0.007470668293535709,
+     [
+      [
+       "\".",
+       -0.007470668293535709
+      ],
+      [
+       "\"",
+       -4.964417934417725
+      ]
+     ]
+    ],
+    [
+     "\n",
+     -0.009407585486769676,
+     [
+      [
+       "\n",
+       -0.009407585486769676
+      ],
+      [
+       "\n\n",
+       -4.685265064239502
+      ]
+     ]
+    ],
+    [
+     "The",
+     -0.14061304926872253,
+     [
+      [
+       "The",
+       -0.14061304926872253
+      ],
+      [
+       "There",
+       -2.747666597366333
+      ]
+     ]
+    ],
+    [
+     " date",
+     -0.1085844486951828,
+     [
+      [
+       " date",
+       -0.1085844486951828
+      ],
+      [
+       " sub",
+       -2.3232545852661133
+      ]
+     ]
+    ],
+    [
+     " is",
+     -0.0024465422611683607,
+     [
+      [
+       " is",
+       -0.0024465422611683607
+      ],
+      [
+       " on",
+       -6.822305202484131
+      ]
+     ]
+    ],
+    [
+     " Monday",
+     -0.05922018736600876,
+     [
+      [
+       " Monday",
+       -0.05922018736600876
+      ],
+      [
+       " July",
+       -4.212883949279785
+      ]
+     ]
+    ],
+    [
+     ",",
+     -0.005333974491804838,
+     [
+      [
+       ",",
+       -0.005333974491804838
+      ],
+      [
+       " July",
+       -5.244294166564941
+      ]
+     ]
+    ],
+    [
+     " July",
+     -0.0002036898076767102,
+     [
+      [
+       " July",
+       -0.0002036898076767102
+      ],
+      [
+       " August",
+       -9.833539962768555
+      ]
+     ]
+    ],
+    [
+     " ",
+     -2.563032649050001e-05,
+     [
+      [
+       " ",
+       -2.563032649050001e-05
+      ],
+      [
+       ",",
+       -10.690373420715332
+      ]
+     ]
+    ],
+    [
+     "2",
+     -9.704106923891231e-05,
+     [
+      [
+       "2",
+       -9.704106923891231e-05
+      ],
+      [
+       "1",
+       -9.550436019897461
+      ]
+     ]
+    ],
+    [
+     "1",
+     -0.006531181745231152,
+     [
+      [
+       "1",
+       -0.006531181745231152
+      ],
+      [
+       "0",
+       -5.134653568267822
+      ]
+     ]
+    ],
+    [
+     ",",
+     -0.0008033760241232812,
+     [
+      [
+       ",",
+       -0.0008033760241232812
+      ],
+      [
+       "st",
+       -7.277502536773682
+      ]
+     ]
+    ],
+    [
+     " ",
+     -1.9073668227065355e-05,
+     [
+      [
+       " ",
+       -1.9073668227065355e-05
+      ],
+      [
+       " and",
+       -12.772783279418945
+      ]
+     ]
+    ],
+    [
+     "1",
+     -1.0609683158691041e-05,
+     [
+      [
+       "1",
+       -1.0609683158691041e-05
+      ],
+      [
+       "6",
+       -11.937323570251465
+      ]
+     ]
+    ],
+    [
+     "9",
+     -0.00017531262710690498,
+     [
+      [
+       "9",
+       -0.00017531262710690498
+      ],
+      [
+       "6",
+       -8.763456344604492
+      ]
+     ]
+    ],
+    [
+     "6",
+     -0.0008243739139288664,
+     [
+      [
+       "6",
+       -0.0008243739139288664
+      ],
+      [
+       "8",
+       -7.208088397979736
+      ]
+     ]
+    ],
+    [
+     "9",
+     -0.0001432998396921903,
+     [
+      [
+       "9",
+       -0.0001432998396921903
+      ],
+      [
+       "8",
+       -10.176580429077148
+      ]
+     ]
+    ],
+    [
+     ".",
+     -0.007249342277646065,
+     [
+      [
+       ".",
+       -0.007249342277646065
+      ],
+      [
+       " (",
+       -5.010730266571045
+      ]
+     ]
+    ],
+    [
+     "\n",
+     -0.01812446489930153,
+     [
+      [
+       "\n",
+       -0.01812446489930153
+      ],
+      [
+       "\n\n",
+       -4.139920234680176
+      ]
+     ]
+    ],
+    [
+     "There",
+     -0.48399147391319275,
+     [
+      [
+       "There",
+       -0.48399147391319275
+      ],
+      [
+       "The",
+       -1.1013697385787964
+      ]
+     ]
+    ],
+    [
+     " is",
+     -0.16484646499156952,
+     [
+      [
+       " is",
+       -0.16484646499156952
+      ],
+      [
+       " are",
+       -2.402952194213867
+      ]
+     ]
+    ],
+    [
+     " a",
+     -0.00023814891756046563,
+     [
+      [
+       " a",
+       -0.00023814891756046563
+      ],
+      [
+       " an",
+       -8.554553985595703
+      ]
+     ]
+    ]
+   ],
+   "content": "",
+   "reasoning": "The user wants a detailed caption for the provided image.\nThe image is a photograph of a newspaper, specifically the front page of The New York Times.\nThe headline is \"MEN WALK ON MOON\".\nThe date is Monday, July 21, 1969.\nThere is a",
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 1048,
+    "prompt_ms": 1050.815,
+    "prompt_per_token_ms": 1.00268606870229,
+    "prompt_per_second": 997.3211269348077,
+    "predicted_n": 64,
+    "predicted_ms": 1598.183,
+    "predicted_per_token_ms": 25.367984126984126,
+    "predicted_per_second": 39.41976607184534
+   }
+  }
+ }
+}

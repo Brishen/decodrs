@@ -209,6 +209,12 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     // chunk's 16 weights, 16 tokens of x, 16 accumulators): 2 per SM need <= 64
     ("linear_dense_t", 64, 32768),
     ("add_f32", 42, 0),
+    // vision.ptx (the Qwen3-VL encoder)
+    ("layer_norm", 24, 128),
+    ("add_bias", 16, 0),
+    ("gelu", 16, 0),
+    // 512 threads: 128 registers is the hard ceiling
+    ("attn_full_d72", 104, 18688),
     ("silu_mul", 42, 0),
     ("sigmoid_mul", 42, 0),
     ("store_f16", 42, 0),

@@ -1,0 +1,381 @@
+// Vision encoder kernels (Qwen3-VL ViT, the `mmproj` of a qwen35 model):
+// LayerNorm with weight and bias, a row-broadcast bias add, GELU (tanh
+// form, as ggml's gelu) and non-causal attention over all tokens.
+// Hand-written PTX; see common.inc for the macros.
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+
+.shared .align 4 .b8 ln_sm[128];
+
+// ---------------------------------------------------------------------
+// layer_norm(x, y, w, b, dim, eps): one CTA per row (grid.x = row).
+//   mean = sum(x) / dim;  var = sum((x - mean)^2) / dim
+//   y = (x - mean) / sqrt(var + eps) * w + b
+// The partial sums are reduced in a fixed order (lanes, then warps).
+// ---------------------------------------------------------------------
+.visible .entry layer_norm(
+    .param .u64 p_x, .param .u64 p_y, .param .u64 p_w, .param .u64 p_b,
+    .param .u32 p_dim, .param .f32 p_eps)
+{
+    .reg .pred %p;
+    .reg .b32 %me, %T, %dim, %g, %i, %r, %t, %nw, %sm;
+    .reg .b64 %x, %y, %w, %b, %off, %a, %step, %aw, %ab, %ay;
+    .reg .f32 %s, %f, %ft, %eps, %mean, %scale, %fw, %fb, %fd;
+
+    ld.param.u64 %x, [p_x];
+    ld.param.u64 %y, [p_y];
+    ld.param.u64 %w, [p_w];
+    ld.param.u64 %b, [p_b];
+    ld.param.u32 %dim, [p_dim];
+    ld.param.f32 %eps, [p_eps];
+    mov.u32 %me, %tid.x;
+    mov.u32 %T, %ntid.x;
+    mov.u32 %g, %ctaid.x;
+    mul.lo.u32 %t, %g, %dim;
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %x, %x, %off;
+    add.u64 %y, %y, %off;
+    mul.wide.u32 %step, %T, 4;
+    shr.u32 %nw, %T, 5;
+    mov.u32 %sm, ln_sm;
+    cvt.rn.f32.u32 %fd, %dim;
+
+    // ---- pass 1: sum
+    mov.f32 %s, 0f00000000;
+    mov.u32 %i, %me;
+    mul.wide.u32 %off, %me, 4;
+    add.u64 %a, %x, %off;
+    setp.ge.u32 %p, %i, %dim;
+    @%p bra L_s1_done;
+L_s1:
+    ld.global.f32 %f, [%a];
+    add.f32 %s, %s, %f;
+    add.u64 %a, %a, %step;
+    add.u32 %i, %i, %T;
+    setp.lt.u32 %p, %i, %dim;
+    @%p bra L_s1;
+L_s1_done:
+    #WARPSUM %s, %r, %ft
+    shr.u32 %t, %me, 5;
+    shl.b32 %t, %t, 2;
+    add.u32 %t, %t, %sm;
+    st.shared.f32 [%t], %s;
+    bar.sync 0;
+    mov.f32 %s, 0f00000000;
+    mov.u32 %i, 0;
+    mov.u32 %r, %sm;
+L_w1:
+    ld.shared.f32 %f, [%r];
+    add.f32 %s, %s, %f;
+    add.u32 %r, %r, 4;
+    add.u32 %i, %i, 1;
+    setp.lt.u32 %p, %i, %nw;
+    @%p bra L_w1;
+    div.rn.f32 %mean, %s, %fd;
+    bar.sync 0;
+
+    // ---- pass 2: sum of squared deviations
+    mov.f32 %s, 0f00000000;
+    mov.u32 %i, %me;
+    mul.wide.u32 %off, %me, 4;
+    add.u64 %a, %x, %off;
+    setp.ge.u32 %p, %i, %dim;
+    @%p bra L_s2_done;
+L_s2:
+    ld.global.f32 %f, [%a];
+    sub.f32 %f, %f, %mean;
+    fma.rn.f32 %s, %f, %f, %s;
+    add.u64 %a, %a, %step;
+    add.u32 %i, %i, %T;
+    setp.lt.u32 %p, %i, %dim;
+    @%p bra L_s2;
+L_s2_done:
+    #WARPSUM %s, %r, %ft
+    shr.u32 %t, %me, 5;
+    shl.b32 %t, %t, 2;
+    add.u32 %t, %t, %sm;
+    st.shared.f32 [%t], %s;
+    bar.sync 0;
+    mov.f32 %s, 0f00000000;
+    mov.u32 %i, 0;
+    mov.u32 %r, %sm;
+L_w2:
+    ld.shared.f32 %f, [%r];
+    add.f32 %s, %s, %f;
+    add.u32 %r, %r, 4;
+    add.u32 %i, %i, 1;
+    setp.lt.u32 %p, %i, %nw;
+    @%p bra L_w2;
+    div.rn.f32 %s, %s, %fd;
+    add.f32 %s, %s, %eps;
+    sqrt.rn.f32 %s, %s;
+    rcp.rn.f32 %scale, %s;
+
+    // ---- y = (x - mean) * scale * w + b
+    mov.u32 %i, %me;
+    mul.wide.u32 %off, %me, 4;
+    add.u64 %a, %x, %off;
+    add.u64 %ay, %y, %off;
+    add.u64 %aw, %w, %off;
+    add.u64 %ab, %b, %off;
+    setp.ge.u32 %p, %i, %dim;
+    @%p bra L_done;
+L_out:
+    ld.global.f32 %f, [%a];
+    ld.global.f32 %fw, [%aw];
+    ld.global.f32 %fb, [%ab];
+    sub.f32 %f, %f, %mean;
+    mul.f32 %f, %f, %scale;
+    fma.rn.f32 %f, %f, %fw, %fb;
+    st.global.f32 [%ay], %f;
+    add.u64 %a, %a, %step;
+    add.u64 %ay, %ay, %step;
+    add.u64 %aw, %aw, %step;
+    add.u64 %ab, %ab, %step;
+    add.u32 %i, %i, %T;
+    setp.lt.u32 %p, %i, %dim;
+    @%p bra L_out;
+L_done:
+    ret;
+}
+
+// ---------------------------------------------------------------------
+// add_bias(x, b, y, n, width):  y[i] = x[i] + b[i % width]
+// ---------------------------------------------------------------------
+.visible .entry add_bias(
+    .param .u64 p_x, .param .u64 p_b, .param .u64 p_y, .param .u32 p_n, .param .u32 p_w)
+{
+    .reg .pred %p;
+    .reg .b32 %i, %n, %t, %w, %c;
+    .reg .b64 %x, %b, %y, %off;
+    .reg .f32 %fx, %fb;
+    ld.param.u64 %x, [p_x];
+    ld.param.u64 %b, [p_b];
+    ld.param.u64 %y, [p_y];
+    ld.param.u32 %n, [p_n];
+    ld.param.u32 %w, [p_w];
+    #GIDX %i, %t
+    setp.ge.u32 %p, %i, %n;
+    @%p bra L_done;
+    rem.u32 %c, %i, %w;
+    mul.wide.u32 %off, %i, 4;
+    add.u64 %x, %x, %off;
+    add.u64 %y, %y, %off;
+    mul.wide.u32 %off, %c, 4;
+    add.u64 %b, %b, %off;
+    ld.global.f32 %fx, [%x];
+    ld.global.f32 %fb, [%b];
+    add.f32 %fx, %fx, %fb;
+    st.global.f32 [%y], %fx;
+L_done:
+    ret;
+}
+
+// ---------------------------------------------------------------------
+// gelu(x, y, n):  y = 0.5 x (1 + tanh(sqrt(2/pi) (x + 0.044715 x^3)))
+//   tanh(z) = 1 - 2 / (exp(2z) + 1)   (exp via ex2.approx, within 2 ulp)
+// ---------------------------------------------------------------------
+.visible .entry gelu(
+    .param .u64 p_x, .param .u64 p_y, .param .u32 p_n)
+{
+    .reg .pred %p;
+    .reg .b32 %i, %n, %t;
+    .reg .b64 %x, %y, %off;
+    .reg .f32 %fx, %fz, %fe, %ft;
+    ld.param.u64 %x, [p_x];
+    ld.param.u64 %y, [p_y];
+    ld.param.u32 %n, [p_n];
+    #GIDX %i, %t
+    setp.ge.u32 %p, %i, %n;
+    @%p bra L_done;
+    mul.wide.u32 %off, %i, 4;
+    add.u64 %x, %x, %off;
+    add.u64 %y, %y, %off;
+    ld.global.f32 %fx, [%x];
+    mul.f32 %fz, %fx, %fx;
+    mul.f32 %fz, %fz, %fx;
+    fma.rn.f32 %fz, %fz, $(f32 0.044715), %fx;
+    mul.f32 %fz, %fz, $(f32 0.7978845608028654);
+    add.f32 %fz, %fz, %fz;
+    #EXP %fe, %fz
+    add.f32 %fe, %fe, $(f32 1.0);
+    mov.f32 %fz, $(f32 2.0);
+    div.rn.f32 %ft, %fz, %fe;
+    mov.f32 %fz, $(f32 1.0);
+    sub.f32 %ft, %fz, %ft;
+    add.f32 %ft, %ft, %fz;
+    mul.f32 %ft, %ft, %fx;
+    mul.f32 %ft, %ft, $(f32 0.5);
+    st.global.f32 [%y], %ft;
+L_done:
+    ret;
+}
+
+// ---------------------------------------------------------------------
+// attn_full_d72(q, k, v, out, n, ts, scale): non-causal attention, head
+// dim 72. q, k, v: [n][n_head][72] with ts floats between tokens; out:
+// [n][n_head][72] (ts floats between tokens as well).
+//   grid = (ceil(n / 16), n_head), 512 threads: warp w of CTA (bx, h)
+//   serves query bx * 16 + w of head h.
+// Keys are streamed in tiles of 32 through shared memory (K rows padded to
+// 73 floats: lane j reads row j without bank conflicts). Lane j scores key
+// j of the tile against the query held in registers; an online softmax
+// over the tiles keeps (max, sum) per query and lanes own the output dims
+// lane, lane + 32 and (lanes 0..7) lane + 64.
+// ---------------------------------------------------------------------
+#def AT_D 72
+#def AT_KS 73
+#def AT_TILE 32
+.shared .align 16 .b8 at_k[9344];
+.shared .align 16 .b8 at_v[9344];
+
+.visible .entry attn_full_d72(
+    .param .u64 p_q, .param .u64 p_k, .param .u64 p_v, .param .u64 p_o,
+    .param .u32 p_n, .param .u32 p_ts, .param .f32 p_scale)
+{
+    .reg .pred %p, %qv, %kv, %lo8;
+    .reg .b32 %me, %lane, %warp, %n, %ts, %h, %qi, %t0, %idx, %key, %d, %t, %r, %kb, %vb, %smk, %smv, %jj;
+    .reg .b64 %q, %k, %v, %o, %off, %a;
+    .reg .f32 %scale, %s, %kf, %m, %mt, %mn, %corr, %pp, %l, %ps, %ft, %pj, %vf, %acc0, %acc1, %acc2;
+    .reg .f32 %q<72>;
+
+    ld.param.u64 %q, [p_q];
+    ld.param.u64 %k, [p_k];
+    ld.param.u64 %v, [p_v];
+    ld.param.u64 %o, [p_o];
+    ld.param.u32 %n, [p_n];
+    ld.param.u32 %ts, [p_ts];
+    ld.param.f32 %scale, [p_scale];
+    mov.u32 %me, %tid.x;
+    and.b32 %lane, %me, 31;
+    shr.u32 %warp, %me, 5;
+    mov.u32 %h, %ctaid.y;
+    mov.u32 %t, %ctaid.x;
+    shl.b32 %qi, %t, 4;
+    add.u32 %qi, %qi, %warp;
+    setp.lt.u32 %qv, %qi, %n;
+    setp.lt.u32 %lo8, %lane, 8;
+    mov.u32 %smk, at_k;
+    mov.u32 %smv, at_v;
+
+    // the query (times the scale) in registers: every lane holds all 72
+    mov.f32 %acc0, 0f00000000;
+    #rep d 0 72
+    mov.f32 %q$(d), 0f00000000;
+    #endrep
+    @!%qv bra L_q_done;
+    mul.lo.u32 %t, %qi, %ts;
+    mad.lo.u32 %t, %h, $(AT_D), %t;
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %a, %q, %off;
+    #rep d 0 72
+    ld.global.f32 %q$(d), [%a+$(4*d)];
+    mul.f32 %q$(d), %q$(d), %scale;
+    #endrep
+L_q_done:
+    mov.f32 %m, 0fFF800000;
+    mov.f32 %l, 0f00000000;
+    mov.f32 %acc0, 0f00000000;
+    mov.f32 %acc1, 0f00000000;
+    mov.f32 %acc2, 0f00000000;
+    // lane j's K row in shared memory
+    mul.lo.u32 %kb, %lane, $(4*AT_KS);
+    add.u32 %kb, %kb, %smk;
+
+    mov.u32 %t0, 0;
+L_tile:
+    // ---- the CTA loads keys t0 .. t0+31 of head h (zeros past n)
+    mov.u32 %idx, %me;
+L_ld:
+    div.u32 %key, %idx, $(AT_D);
+    mul.lo.u32 %d, %key, $(AT_D);
+    sub.u32 %d, %idx, %d;
+    add.u32 %t, %t0, %key;
+    setp.lt.u32 %kv, %t, %n;
+    mov.f32 %kf, 0f00000000;
+    mov.f32 %vf, 0f00000000;
+    mul.lo.u32 %t, %t, %ts;
+    mad.lo.u32 %t, %h, $(AT_D), %t;
+    add.u32 %t, %t, %d;
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %a, %k, %off;
+    @%kv ld.global.f32 %kf, [%a];
+    add.u64 %a, %v, %off;
+    @%kv ld.global.f32 %vf, [%a];
+    mad.lo.u32 %r, %key, $(AT_KS), %d;
+    shl.b32 %r, %r, 2;
+    add.u32 %r, %r, %smk;
+    st.shared.f32 [%r], %kf;
+    shl.b32 %r, %idx, 2;
+    add.u32 %r, %r, %smv;
+    st.shared.f32 [%r], %vf;
+    add.u32 %idx, %idx, 512;
+    setp.lt.u32 %p, %idx, $(AT_TILE*AT_D);
+    @%p bra L_ld;
+    bar.sync 0;
+
+    @!%qv bra L_tile_next;
+    // ---- lane j: score of key t0 + j
+    mov.f32 %s, 0f00000000;
+    #rep d 0 72
+    ld.shared.f32 %kf, [%kb+$(4*d)];
+    fma.rn.f32 %s, %q$(d), %kf, %s;
+    #endrep
+    add.u32 %t, %t0, %lane;
+    setp.lt.u32 %kv, %t, %n;
+    @!%kv mov.f32 %s, 0fFF800000;
+    // ---- online softmax update
+    mov.f32 %mt, %s;
+    #WARPMAX %mt, %r, %ft
+    max.f32 %mn, %m, %mt;
+    sub.f32 %corr, %m, %mn;
+    #EXP %corr, %corr
+    sub.f32 %pp, %s, %mn;
+    #EXP %pp, %pp
+    mov.f32 %ps, %pp;
+    #WARPSUM %ps, %r, %ft
+    fma.rn.f32 %l, %l, %corr, %ps;
+    mul.f32 %acc0, %acc0, %corr;
+    mul.f32 %acc1, %acc1, %corr;
+    mul.f32 %acc2, %acc2, %corr;
+    mov.f32 %m, %mn;
+    // ---- acc += p_j * v_j over the 32 keys of the tile
+    shl.b32 %vb, %lane, 2;
+    add.u32 %vb, %vb, %smv;
+    #rep j 0 32
+    mov.b32 %r, %pp;
+    shfl.sync.idx.b32 %r, %r, $(j), 31, 0xffffffff;
+    mov.b32 %pj, %r;
+    ld.shared.f32 %vf, [%vb+$(4*(j*AT_D))];
+    fma.rn.f32 %acc0, %pj, %vf, %acc0;
+    ld.shared.f32 %vf, [%vb+$(4*(j*AT_D+32))];
+    fma.rn.f32 %acc1, %pj, %vf, %acc1;
+    ld.shared.f32 %vf, [%vb+$(4*(j*AT_D+64))];
+    fma.rn.f32 %acc2, %pj, %vf, %acc2;
+    #endrep
+L_tile_next:
+    bar.sync 0;
+    add.u32 %t0, %t0, $(AT_TILE);
+    setp.lt.u32 %p, %t0, %n;
+    @%p bra L_tile;
+
+    // ---- out = acc / l
+    @!%qv bra L_done;
+    rcp.rn.f32 %l, %l;
+    mul.lo.u32 %t, %qi, %ts;
+    mad.lo.u32 %t, %h, $(AT_D), %t;
+    add.u32 %t, %t, %lane;
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %a, %o, %off;
+    mul.f32 %acc0, %acc0, %l;
+    st.global.f32 [%a], %acc0;
+    mul.f32 %acc1, %acc1, %l;
+    st.global.f32 [%a+128], %acc1;
+    mul.f32 %acc2, %acc2, %l;
+    @%lo8 st.global.f32 [%a+256], %acc2;
+L_done:
+    ret;
+}

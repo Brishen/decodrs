@@ -458,6 +458,38 @@ impl Backend for NvBackend {
         self.launch_1d("add_f32", n, 256, &args)
     }
 
+    fn layer_norm(&mut self, x: View, y: View, rows: usize, dim: usize, w: View, b: View, eps: f32) -> Result<()> {
+        self.enter()?;
+        if rows == 0 {
+            return Ok(());
+        }
+        let args = [Arg::Ptr(self.ptr_f32(x, rows * dim)?), Arg::Ptr(self.ptr_f32(y, rows * dim)?), Arg::Ptr(self.ptr_f32(w, dim)?), Arg::Ptr(self.ptr_f32(b, dim)?), Arg::U32(dim as u32), Arg::F32(eps)];
+        self.launch("layer_norm", (rows as u32, 1), if dim <= 512 { 64 } else { 256 }, 0, &args)
+    }
+
+    fn add_bias(&mut self, x: View, b: View, y: View, rows: usize, width: usize) -> Result<()> {
+        self.enter()?;
+        let n = rows * width;
+        let args = [Arg::Ptr(self.ptr_f32(x, n)?), Arg::Ptr(self.ptr_f32(b, width)?), Arg::Ptr(self.ptr_f32(y, n)?), Arg::U32(n as u32), Arg::U32(width as u32)];
+        self.launch_1d("add_bias", n, 256, &args)
+    }
+
+    fn gelu(&mut self, x: View, y: View, n: usize) -> Result<()> {
+        self.enter()?;
+        let args = [Arg::Ptr(self.ptr_f32(x, n)?), Arg::Ptr(self.ptr_f32(y, n)?), Arg::U32(n as u32)];
+        self.launch_1d("gelu", n, 256, &args)
+    }
+
+    fn attention_full(&mut self, q: View, k: View, v: View, out: View, n: usize, n_head: usize, hd: usize, scale: f32) -> Result<()> {
+        if hd != 72 {
+            return crate::vision::attention_full_host(self, q, k, v, out, n, n_head, hd, scale);
+        }
+        self.enter()?;
+        let w = n * n_head * hd;
+        let args = [Arg::Ptr(self.ptr_f32(q, w)?), Arg::Ptr(self.ptr_f32(k, w)?), Arg::Ptr(self.ptr_f32(v, w)?), Arg::Ptr(self.ptr_f32(out, w)?), Arg::U32(n as u32), Arg::U32((n_head * hd) as u32), Arg::F32(scale)];
+        self.launch("attn_full_d72", (n.div_ceil(16) as u32, n_head as u32), 512, 0, &args)
+    }
+
     fn silu_mul(&mut self, gate: View, x: View, y: View, n: usize) -> Result<()> {
         self.enter()?;
         let args = [Arg::Ptr(self.ptr_f32(gate, n)?), Arg::Ptr(self.ptr_f32(x, n)?), Arg::Ptr(self.ptr_f32(y, n)?), Arg::U32(n as u32)];

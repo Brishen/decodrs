@@ -39,7 +39,7 @@ impl NvBackend {
 
     /// A single matrix of a format with an epilogue entry, on the few-row kernel.
     fn hc_single(&self, w: &QMat, nr: usize, lo: bool) -> bool {
-        nr >= 1 && w.n_mat == 1 && w.scale.is_none() && w.cols % GROUP == 0 && hc_kernel(w.fmt, lo).is_some() && self.q_kind(w.fmt, w.rows, false, nr) == QKernels::Mv
+        nr >= 1 && w.n_mat == 1 && w.scale.is_none() && w.cols % GROUP == 0 && hc_kernel(w.fmt, lo).is_some() && self.q_kind(w.fmt, w.rows, w.cols, false, nr) == QKernels::Mv
     }
 
     fn hc_lo_fits(&self, ops: &[QLinear], nr: usize) -> bool {

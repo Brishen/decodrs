@@ -13,7 +13,7 @@ use crate::{QMat, Result, View};
 impl NvBackend {
     /// The fused few-row kernel serves this call.
     pub(crate) fn glu_fused(&self, w: &QMat, experts: bool, n_rows: usize) -> bool {
-        self.q_kind(w.fmt, w.rows, experts, n_rows) == QKernels::Mv && w.rows % 64 == 0 && kernel(w.fmt, QVar::MvGlu).is_some()
+        self.q_kind(w.fmt, w.rows, w.cols, experts, n_rows) == QKernels::Mv && w.rows % 64 == 0 && kernel(w.fmt, QVar::MvGlu).is_some()
     }
 
     pub(crate) fn linear_q_experts_glu_impl(&mut self, w: &QMat, x: View, ids: View, k: usize, act: View, n_rows: usize) -> Result<()> {
@@ -69,7 +69,7 @@ impl NvBackend {
         }
         let nff = gate.rows;
         let u = gu.add_f32(n_rows * nff);
-        let few = self.q_kind(gate.fmt, gate.rows, false, n_rows) == QKernels::Mv && self.q_kind(up.fmt, up.rows, false, n_rows) == QKernels::Mv;
+        let few = self.q_kind(gate.fmt, gate.rows, gate.cols, false, n_rows) == QKernels::Mv && self.q_kind(up.fmt, up.rows, up.cols, false, n_rows) == QKernels::Mv;
         if few || n_rows <= super::qmat::MV_FUSED_MAX {
             self.linear_q_many_impl(&[crate::QLinear { w: *gate, x, y: gu }, crate::QLinear { w: *up, x, y: u }], n_rows)?;
         } else {

@@ -108,8 +108,8 @@ impl NvBackend {
     }
 
     /// The kernel family for a call of `rows` rows on a matrix of `m_rows`
-    /// in format `fmt`.
-    pub(crate) fn q_kind(&self, fmt: QFmt, m_rows: usize, experts: bool, rows: usize) -> QKernels {
+    /// x `m_cols` in format `fmt`.
+    pub(crate) fn q_kind(&self, fmt: QFmt, m_rows: usize, m_cols: usize, experts: bool, rows: usize) -> QKernels {
         let min_rows = match (experts, fmt) {
             (true, _) => MMA_MIN_ROWS_EXPERTS,
             (false, QFmt::Q8_0 | QFmt::Nvfp4) => MMA_MIN_ROWS,
@@ -117,6 +117,10 @@ impl NvBackend {
             // with the decode, so a matrix with enough 64-row blocks to fill
             // the card takes the tensor cores from fewer rows (bench -- qw)
             (false, _) if m_rows >= 8192 => 8,
+            // a large square-ish matrix (Qwen3.5-27B's 5120-row products with
+            // 5120+ columns): the few-row kernel's time doubles from 4 to 8
+            // rows, the tensor cores' barely moves (bench -- qw --only 27b/)
+            (false, _) if m_rows >= 4096 && m_cols >= 4096 => 8,
             (false, _) if m_rows >= 6144 => 12,
             (false, _) => MMA_MIN_ROWS,
         };
@@ -167,7 +171,7 @@ impl NvBackend {
     /// `y[p] = scale[m_p] * W[m_p] x[p / xdiv]` for the pairs; `x` holds
     /// `n_x` rows.
     pub(crate) fn q_run(&mut self, w: &QMat, x: View, n_x: usize, pairs: &Pairs, py: u64) -> Result<()> {
-        let kind = match self.q_kind(w.fmt, w.rows, pairs.ids != 0, pairs.rows) {
+        let kind = match self.q_kind(w.fmt, w.rows, w.cols, pairs.ids != 0, pairs.rows) {
             _ if pairs.epi != Epi::None => QKernels::Mv,
             QKernels::Plain if kernel(w.fmt, QVar::Plain).is_none() => QKernels::Mv,
             k => k,

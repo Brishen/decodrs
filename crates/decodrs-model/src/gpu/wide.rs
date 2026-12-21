@@ -197,7 +197,7 @@ pub(super) fn half_layer<B: Backend>(r: &mut Run<'_, '_, B>, hp: &Hparams, layer
             let fold = c.lag + 1;
             // product, dense gates and the convolution over all the rows
             let dense = [DenseOut { w: g.alpha.w, dtype: g.alpha.dtype, rows: 2 * nv, y: new_g }];
-            r.be.gdn_in(&GdnIn { w: &g.qkvz.w, x: xin, q: new_q, z: hf.z, conv_dim, h: hf.h, e, dense: &dense, conv_x: q0, conv_rows: rows, pre: None, state: conv_state, kernel: g.conv, cv: hf.cv, ks: hp.ssm_d_conv, n_keep: fold, n_tok: n })?;
+            r.be.gdn_in(&GdnIn { w: &g.qkvz.w(), x: xin, q: new_q, z: hf.z, conv_dim, h: hf.h, e, dense: &dense, conv_x: q0, conv_rows: rows, pre: None, state: conv_state, kernel: g.conv, cv: hf.cv, ks: hp.ssm_d_conv, n_keep: fold, n_tok: n })?;
             let gdn = GdnArgs { qkv: hf.cv, alpha: g0, beta: g0.add_f32(nv), dt_bias: g.dt_bias, a: g.a, state: s_state, out: hf.go, n_tok: rows, hk: nk, hv: nv, s: dd, eps };
             if c.c0 == 0 {
                 r.be.gdn_delta_spec(&GdnSpecArgs { gdn, gate_stride: 2 * nv, pre: None, spec: n == 2 })?;
@@ -228,12 +228,12 @@ pub(super) fn half_layer<B: Backend>(r: &mut Run<'_, '_, B>, hp: &Hparams, layer
                     }
                 }
             };
-            r.be.linear_ptq1_0_add(&g.out.w, xin, hf.x, hf.x, n)?;
+            r.be.linear_ptq1_0_add(&g.out.w(), xin, hf.x, hf.x, n)?;
         }
         Mixer::Attn(a) => {
             let cs = rope.at_f32(pos * hp.n_rot);
             let xin = r.norm_fold(hf.x, hf.h, hf.xh, false, e, layer.attn_norm, eps, a.qkv.fold)?;
-            r.be.linear_ptq1_0_split(&a.qkv.w, xin, &[(2 * attn_w, hf.qf), (kv_w, hf.k), (kv_w, hf.v)], n)?;
+            r.be.linear_ptq1_0_split(&a.qkv.w(), xin, &[(2 * attn_w, hf.qf), (kv_w, hf.k), (kv_w, hf.v)], n)?;
             let row = pos * kv_w * 2;
             let (k_row, v_row) = (View { buf: a.k_cache.buf, off: a.k_cache.off + row }, View { buf: a.v_cache.buf, off: a.v_cache.off + row });
             r.be.attn_prep(&AttnPrep { qf: hf.qf, k: hf.k, v: hf.v, qn: hf.qn, kn: hf.kn, k_row, v_row, q_norm: a.q_norm, k_norm: a.k_norm, cs, n_tok: n, n_head: nh, n_head_kv: nkv, hd, n_rot: hp.n_rot, eps })?;
@@ -243,16 +243,16 @@ pub(super) fn half_layer<B: Backend>(r: &mut Run<'_, '_, B>, hp: &Hparams, layer
                 Some(f) => r.be.sigmoid_fold(hf.qf.add_f32(hd), 2 * hd, hf.ao, hf.ao, n, nh, hd, f.block, f.signs)?,
                 None => r.be.sigmoid_mul(hf.qf.add_f32(hd), 2 * hd, hf.ao, hf.ao, n * nh, hd)?,
             }
-            r.be.linear_ptq1_0_add(&a.out.w, hf.ao, hf.x, hf.x, n)?;
+            r.be.linear_ptq1_0_add(&a.out.w(), hf.ao, hf.x, hf.x, n)?;
         }
     }
     let xin = r.norm_fold(hf.x, hf.h, hf.xh, false, e, layer.post_norm, eps, layer.gate_up.fold)?;
     match layer.down.fold {
-        Some(f) => r.be.linear_gated_fold(&layer.gate_up.w, xin, hf.gate, hf.up, hf.up, n, f.block, f.signs)?,
+        Some(f) => r.be.linear_gated_fold(&layer.gate_up.w(), xin, hf.gate, hf.up, hf.up, n, f.block, f.signs)?,
         None => {
-            r.be.linear_ptq1_0_split(&layer.gate_up.w, xin, &[(n_ff, hf.gate), (n_ff, hf.up)], n)?;
+            r.be.linear_ptq1_0_split(&layer.gate_up.w(), xin, &[(n_ff, hf.gate), (n_ff, hf.up)], n)?;
             r.be.silu_mul(hf.gate, hf.up, hf.up, n * n_ff)?;
         }
     }
-    r.be.linear_ptq1_0_add(&layer.down.w, hf.up, hf.x, hf.x, n)
+    r.be.linear_ptq1_0_add(&layer.down.w(), hf.up, hf.x, hf.x, n)
 }

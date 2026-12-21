@@ -97,18 +97,34 @@ fn replica(a: &SchedArgs, device: i32) -> Result<Arc<dyn Engine>, String> {
         return crate::sched_q3::nv_replica(a, device);
     }
     let be = NvBackend::with_options(NvOptions { device, ..NvOptions::default() }).map_err(|e| e.to_string())?;
+    pooled(a, be, &format!("device {device}"))
+}
+
+/// `-np N` on both cards as one engine (`--backend gpu2 --placement split`):
+/// the layers split between the cards and, for block-quantised weights,
+/// each feed-forward block's decode rows split too (`GpuModel`), one pool.
+pub fn split(a: &SchedArgs) -> Result<Arc<dyn Engine>, String> {
+    let be = decodrs_gpu::nv2::Nv2Backend::with_options(Default::default()).map_err(|e| e.to_string())?;
+    pooled(a, be, "devices 0+1 (layers split)")
+}
+
+/// The model on `be`, every byte the device(s) have left as the pool.
+fn pooled<B: Backend + Send + 'static>(a: &SchedArgs, be: B, label: &str) -> Result<Arc<dyn Engine>, String> {
     // the model keeps no context of its own: sequences live in the pool
     let model = GpuModel::load_with(a.path, be, GpuOptions { mtp: false, rope_ctx: a.n_ctx, ..GpuOptions::new(16) }).map_err(|e| e.to_string())?;
     let (free, _) = model.backend().mem_info().map_err(|e| e.to_string())?;
     let max_rows = 256;
     // arena (about 0.4 MiB per row), logits, kernel scratch, and what must stay free
     let keep = 300 * MIB + max_rows * MIB / 2 + 256 * MIB;
+    // two devices: the pool and the pass's buffers are mirrored on each, and
+    // each runs its own kernels' scratch (the two-part FFN's on both)
+    let keep = keep + if model.backend().devices() > 1 { std::env::var("DECODRS_SPLIT_KEEP_MIB").ok().and_then(|v| v.parse().ok()).unwrap_or(2048) * MIB } else { 0 };
     let budget = free.checked_sub(keep).ok_or("not enough device memory for a sequence pool")?;
     let opts = BatchOptions { n_ctx: a.n_ctx, page_rows: 256, max_rows, max_seqs: a.parallel, budget_bytes: budget, shared_attention: a.shared_attention };
     let fwd = GpuBatch::new(model, opts)?;
     let lay = fwd.batch().layout();
     eprintln!(
-        "srv    load_model: device {device}: sequence pool {} MiB = {} pages of {} positions ({} MiB each); a live sequence or checkpoint takes {} MiB; {} sequences at once, {} rows per pass",
+        "srv    load_model: {label}: sequence pool {} MiB = {} pages of {} positions ({} MiB each); a live sequence or checkpoint takes {} MiB; {} sequences at once, {} rows per pass",
         lay.budget_bytes / MIB,
         lay.budget_bytes / lay.page_bytes,
         lay.page_rows,

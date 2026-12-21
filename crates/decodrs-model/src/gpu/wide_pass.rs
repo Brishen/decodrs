@@ -76,7 +76,7 @@ impl<B: Backend> GpuModel<B> {
             on!(hi);
             let hf = &w.half[hi];
             let xin = r.norm_fold(hf.x, w.hfin.add_f32(2 * hi * e), hf.xh, true, e, *out_norm, eps, output.fold)?;
-            r.be.linear_ptq1_0(&output.w, xin, w.logits.add_f32(2 * hi * hp.n_vocab), n_half[hi])?;
+            r.be.linear_ptq1_0(&output.w(), xin, w.logits.add_f32(2 * hi * hp.n_vocab), n_half[hi])?;
         }
         if two {
             r.be.on_replica(None)?;

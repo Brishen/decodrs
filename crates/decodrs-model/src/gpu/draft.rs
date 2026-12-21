@@ -403,6 +403,9 @@ impl<B: Backend> GpuModel<B> {
     /// or through the general pass. Both give the same results bit for bit;
     /// this exists for tests and measurements.
     pub fn set_decode_pass(&mut self, on: bool) -> Result<(), String> {
+        if on && !self.ptq {
+            return Err("the decode pass is written for PTQ1_0 weights".into());
+        }
         self.flush().map_err(|e| e.to_string())?;
         self.dec.enabled = on;
         Ok(())
@@ -488,7 +491,7 @@ impl<B: Backend> GpuModel<B> {
                     // the q k v + gate product, the dense gates and the convolution
                     // (one launch where the backend has it)
                     let gin = GdnIn {
-                        w: &g.qkvz.w,
+                        w: &g.qkvz.w(),
                         x: xin,
                         q: new_q,
                         z: d.z,
@@ -535,11 +538,11 @@ impl<B: Backend> GpuModel<B> {
                             }
                         }
                     };
-                    op!("linear ssm_out", linear_ptq1_0_add(&g.out.w, xin, d.x, d.x, n));
+                    op!("linear ssm_out", linear_ptq1_0_add(&g.out.w(), xin, d.x, d.x, n));
                 }
                 Mixer::Attn(a) => {
                     let xin = r.norm_fold(d.x, d.h, d.xh, false, e, layer.attn_norm, eps, a.qkv.fold)?;
-                    op!("linear attn q+k+v", linear_ptq1_0_split(&a.qkv.w, xin, &[(2 * attn_w, d.qf), (kv_w, d.k), (kv_w, d.v)], n));
+                    op!("linear attn q+k+v", linear_ptq1_0_split(&a.qkv.w(), xin, &[(2 * attn_w, d.qf), (kv_w, d.k), (kv_w, d.v)], n));
                     // head norms, RoPE and the K/V append (one launch where the backend has it)
                     let row = p0 * kv_w * 2;
                     let (k_row, v_row) = (View { buf: a.k_cache.buf, off: a.k_cache.off + row }, View { buf: a.v_cache.buf, off: a.v_cache.off + row });
@@ -557,7 +560,7 @@ impl<B: Backend> GpuModel<B> {
                         None => op!("sigmoid_mul", sigmoid_mul(d.qf.add_f32(hd), 2 * hd, d.ao, d.ao, n * nh, hd)),
                     }
                     let xin = d.ao;
-                    op!("linear attn_out", linear_ptq1_0_add(&a.out.w, xin, d.x, d.x, n));
+                    op!("linear attn_out", linear_ptq1_0_add(&a.out.w(), xin, d.x, d.x, n));
                 }
             }
 
@@ -565,18 +568,18 @@ impl<B: Backend> GpuModel<B> {
             let xin = r.norm_fold(d.x, d.h, d.xh, false, e, layer.post_norm, eps, layer.gate_up.fold)?;
             match layer.down.fold {
                 // product, gate and fold (one launch where the backend has it)
-                Some(f) => op!("linear ffn gate+up", linear_gated_fold(&layer.gate_up.w, xin, d.gate, d.up, d.up, n, f.block, f.signs)),
+                Some(f) => op!("linear ffn gate+up", linear_gated_fold(&layer.gate_up.w(), xin, d.gate, d.up, d.up, n, f.block, f.signs)),
                 None => {
-                    op!("linear ffn gate+up", linear_ptq1_0_split(&layer.gate_up.w, xin, &[(n_ff, d.gate), (n_ff, d.up)], n));
+                    op!("linear ffn gate+up", linear_ptq1_0_split(&layer.gate_up.w(), xin, &[(n_ff, d.gate), (n_ff, d.up)], n));
                     op!("silu_mul", silu_mul(d.gate, d.up, d.up, n * n_ff));
                 }
             }
-            op!("linear ffn_down", linear_ptq1_0_add(&layer.down.w, d.up, d.x, d.x, n));
+            op!("linear ffn_down", linear_ptq1_0_add(&layer.down.w(), d.up, d.x, d.x, n));
         }
 
         // ---- head: every token's hidden state and logits
         let xin = r.norm_fold(d.x, d.hfin, d.xh, true, e, *out_norm, eps, output.fold)?;
-        op!("linear lm_head", linear_ptq1_0(&output.w, xin, d.logits, n));
+        op!("linear lm_head", linear_ptq1_0(&output.w(), xin, d.logits, n));
         d.cur = new;
         Ok(())
     }
@@ -716,7 +719,7 @@ impl<B: Backend> GpuModel<B> {
         op!("mtp ffn_down", linear_q6k(&m.down, d.up, &[(e, x)], 1, Some(x)));
         r.n = 1;
         let xin = r.norm_fold(x, d.h, d.xh, keep_h, e, m.head_norm, eps, output.fold)?;
-        op!("mtp lm_head", linear_ptq1_0(&output.w, xin, d.logits, 1));
+        op!("mtp lm_head", linear_ptq1_0(&output.w(), xin, d.logits, 1));
         Ok(())
     }
 

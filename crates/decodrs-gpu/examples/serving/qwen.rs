@@ -56,6 +56,18 @@ const SHAPES: &[(&str, QFmt, usize, usize, usize, Op)] = &[
     ("iq2s/exp_gate_up+glu 2560->2x640", QFmt::Iq2S, 1280, 2560, 256, Op::ExpGlu),
     ("iq3s/exp_gate_up+glu 2560->2x640", QFmt::Iq3S, 1280, 2560, 256, Op::ExpGlu),
     ("iq4nl/exp_down 640->2560", QFmt::Iq4Nl, 2560, 640, 256, Op::ExpDown),
+    // Qwen3.5-27B dense K-quants (Gliese Q5_K_M; names "27b/")
+    ("27b/q5k/ffn_gate_up+glu 5120->2x17408", QFmt::Q5K, 34816, 5120, 1, Op::DenseGlu),
+    ("27b/q5k/ffn_down 17408->5120", QFmt::Q5K, 5120, 17408, 1, Op::Dense),
+    ("27b/q6k/ffn_down 17408->5120", QFmt::Q6K, 5120, 17408, 1, Op::Dense),
+    ("27b/q5k/ffn_down_part 9728->5120", QFmt::Q5K, 5120, 9728, 1, Op::Dense),
+    ("27b/q5k/attn_qkv 5120->10240", QFmt::Q5K, 10240, 5120, 1, Op::Dense),
+    ("27b/q5k/attn_gate 5120->6144", QFmt::Q5K, 6144, 5120, 1, Op::Dense),
+    ("27b/q5k/ssm_out 6144->5120", QFmt::Q5K, 5120, 6144, 1, Op::Dense),
+    ("27b/q5k/attn_q 5120->12288", QFmt::Q5K, 12288, 5120, 1, Op::Dense),
+    ("27b/q5k/attn_k 5120->1024", QFmt::Q5K, 1024, 5120, 1, Op::Dense),
+    ("27b/q5k/ssm_alpha 5120->48", QFmt::Q5K, 48, 5120, 1, Op::Dense),
+    ("27b/q6k/head 5120->248320", QFmt::Q6K, 248320, 5120, 1, Op::Dense),
 ];
 
 const K: usize = 10;

@@ -14,7 +14,7 @@ use decodrs_api::Logits;
 use decodrs_gpu::{AttnArgs, Backend, GdnArgs, NormKind, PagedKv, SeqKv, View, ATTN_CHUNK_KEYS};
 
 use super::batch::{Batch, BatchEntry};
-use super::{DevResult, GpuModel, Mixer};
+use super::{ffn_parts, DevResult, GpuModel, Mixer, StackW};
 
 /// The rows of one entry inside a pass.
 struct Seg {
@@ -193,12 +193,17 @@ tick!("embed");
                 Mixer::Gdn(g) => {
                     let (qkv, z, cv, go, rg, al) = (a[0], a[1], a[2], a[3], a[4], a[5]);
                     let xin = norm_fold!(x, n, layer.attn_norm, g.qkvz.fold, true);
-                    be.linear_ptq1_0_split(&g.qkvz.w, xin, &[(conv_dim, qkv), (value_dim, z)], n)?;
+                    g.qkvz.split(be, xin, &[(conv_dim, qkv), (value_dim, z)], n)?;
                     tick!("ternary linears");
                     // gates: alpha rows, then beta rows
                     let be_ = al.add_f32(n * nv);
-                    be.linear_dense(g.alpha.w, g.alpha.dtype, nv, e, h, al, n)?;
-                    be.linear_dense(g.beta.w, g.beta.dtype, nv, e, h, be_, n)?;
+                    match &g.gates_q {
+                        Some(gq) => gq.split(be, h, &[(nv, al), (nv, be_)], n)?,
+                        None => {
+                            be.linear_dense(g.alpha.w, g.alpha.dtype, nv, e, h, al, n)?;
+                            be.linear_dense(g.beta.w, g.beta.dtype, nv, e, h, be_, n)?;
+                        }
+                    }
                     tick!("gate projections");
                     let args = |r0: usize, n_tok: usize, state: View| GdnArgs { qkv: cv.add_f32(r0 * conv_dim), alpha: al.add_f32(r0 * nv), beta: be_.add_f32(r0 * nv), dt_bias: g.dt_bias, a: g.a, state, out: go.add_f32(r0 * value_dim), n_tok, hk: nk, hv: nv, s: d, eps };
                     if n_dec > 0 {
@@ -233,13 +238,13 @@ tick!("recurrent state");
                         }
                     };
 tick!("norm + fold");
-                    be.linear_ptq1_0_add(&g.out.w, xin, x, x, n)?;
+                    g.out.apply_add(be, xin, x, x, xh, n)?;
                     tick!("ternary linears");
                 }
                 Mixer::Attn(at) => {
                     let (qf, k, qn, ao, kn, v) = (a[0], a[1], a[2], a[3], a[4], a[5]);
                     let xin = norm_fold!(x, n, layer.attn_norm, at.qkv.fold, false);
-                    be.linear_ptq1_0_split(&at.qkv.w, xin, &[(2 * attn_w, qf), (kv_w, k), (kv_w, v)], n)?;
+                    at.qkv.split(be, xin, &[(2 * attn_w, qf), (kv_w, k), (kv_w, v)], n)?;
                     tick!("ternary linears");
                     be.norm(NormKind::Rms, qf, 2 * hd, qn, n * nh, hd, Some(at.q_norm), eps)?;
                     be.norm(NormKind::Rms, k, hd, kn, n * nkv, hd, Some(at.k_norm), eps)?;
@@ -286,20 +291,35 @@ tick!("attention");
                         be.hadamard(ao, ao, n, attn_w, f.block, f.signs, false)?;
                     }
 tick!("norm + fold");
-                    be.linear_ptq1_0_add(&at.out.w, ao, x, x, n)?;
+                    at.out.apply_add(be, ao, x, x, xh, n)?;
                     tick!("ternary linears");
                 }
             }
             // ---- feed-forward
             let xin = norm_fold!(x, n, layer.post_norm, layer.gate_up.fold, false);
-            be.linear_ptq1_0_split(&layer.gate_up.w, xin, &[(n_ff, gate), (n_ff, up)], n)?;
+            // block-quantised: xh and xl are free here (no folds; xl is the head's)
+            match (&layer.half, &layer.gate_up.mat, &layer.down.mat) {
+                (Some(hf), StackW::Glu(wa), StackW::Q(da)) => {
+                    ffn_parts(be, hf, wa, &da[0], xin, x, [up, gate], [xh, xl], n, e)?;
+                    tick!("ternary linears");
+                    continue;
+                }
+                (_, StackW::Glu(w), _) => {
+                    be.linear_q_glu(w, xin, up, n)?;
+                    layer.down.apply_add(be, up, x, x, xh, n)?;
+                    tick!("ternary linears");
+                    continue;
+                }
+                _ => {}
+            }
+            layer.gate_up.split(be, xin, &[(n_ff, gate), (n_ff, up)], n)?;
             tick!("ternary linears");
             match layer.down.fold {
                 Some(f) => be.gated_fold(up, Some(gate), up, n, n_ff, f.block, f.signs, None, None)?,
                 None => be.silu_mul(gate, up, up, n * n_ff)?,
             }
 tick!("norm + fold");
-            be.linear_ptq1_0_add(&layer.down.w, up, x, x, n)?;
+            layer.down.apply_add(be, up, x, x, xh, n)?;
             tick!("ternary linears");
         }
         // ---- head: the rows somebody reads, gathered
@@ -313,7 +333,7 @@ tick!("norm + fold");
                 xl
             };
             let xin = norm_fold!(src, want.len(), *out_norm, output.fold, false);
-            be.linear_ptq1_0(&output.w, xin, b.logits.into(), want.len())?;
+            output.apply(be, xin, b.logits.into(), want.len())?;
             tick!("head");
         }
         Ok(())

@@ -96,7 +96,8 @@ struct Args {
     #[arg(long)]
     snapshot_interval: Option<usize>,
     /// qwen4exp models: one replica per card, one model over two cards, or
-    /// by fit (auto | replica | split).
+    /// by fit (auto | replica | split). qwen35 with `-np > 1` on gpu2: one
+    /// replica per card (auto, replica) or one engine over both (split).
     #[arg(long, default_value = "auto")]
     placement: String,
     /// Tokens per forward call during prompt processing (default 512; 4096
@@ -191,6 +192,12 @@ struct Args {
     /// Same as `--spec-type none`.
     #[arg(long)]
     no_draft: bool,
+    /// A small model of the same tokenizer that drafts tokens for this one
+    /// (`-md`; qwen35, one slot): it guesses up to `--spec-draft-n-max`
+    /// tokens (default 4, at most 8) and the model verifies them in one pass.
+    /// The output is the model's own either way.
+    #[arg(long)]
+    model_draft: Option<String>,
 }
 
 /// Whether to draft, from `--spec-type` / `--spec-draft-n-max` / `--no-draft`
@@ -198,6 +205,12 @@ struct Args {
 fn want_draft(args: &Args) -> (bool, Vec<String>) {
     let mut notes = Vec::new();
     let mut on = !args.no_draft;
+    if args.model_draft.is_some() {
+        if args.spec_draft_n_max.as_deref() == Some("0") || matches!(args.spec_type.as_deref(), Some("none") | Some("off")) {
+            on = false;
+        }
+        return (on, notes);
+    }
     match args.spec_type.as_deref() {
         None | Some("draft-mtp") => {}
         Some("none") | Some("off") => on = false,
@@ -219,6 +232,9 @@ fn want_draft(args: &Args) -> (bool, Vec<String>) {
 /// second verifies the extra ones (`--backend gpu2 --spec-draft-n-max 2..`;
 /// the weights are then loaded on both cards).
 fn draft_width(args: &Args) -> usize {
+    if args.model_draft.is_some() {
+        return args.spec_draft_n_max.as_deref().and_then(|v| v.parse::<usize>().ok()).unwrap_or(4).clamp(1, decodrs_model::gpu::MAX_LOGIT_ROWS - 1);
+    }
     let n = args.spec_draft_n_max.as_deref().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1);
     if args.backend == "gpu2" && !args.no_draft {
         n.clamp(1, 3)
@@ -236,6 +252,7 @@ fn normalize_args(args: impl IntoIterator<Item = String>) -> Vec<String> {
         ("-ctk", "--cache-type-k"),
         ("-ctv", "--cache-type-v"),
         ("-np", "--parallel"),
+        ("-md", "--model-draft"),
     ];
     args.into_iter()
         .map(|a| {
@@ -284,6 +301,27 @@ where
     Ok(Box::new(model))
 }
 
+/// The model with a separate draft model (`--model-draft`): the draft model
+/// on one card of its own context (the second one with `--backend gpu2`).
+fn pair_forward(path: &str, dpath: &str, args: &Args) -> Result<Box<dyn Forward>, String> {
+    use decodrs_gpu::nv::{NvBackend, NvOptions};
+    use decodrs_model::{DraftPair, GpuModel, GpuOptions};
+    let n = draft_width(args);
+    let opts = |n_ctx| GpuOptions { mtp: false, ..GpuOptions::new(n_ctx) };
+    let draft_dev = if args.backend == "gpu2" { decodrs_gpu::nv2::Nv2Options::default().devices[1] } else { NvOptions::default().device };
+    let draft = GpuModel::load_with(dpath, NvBackend::with_options(NvOptions { device: draft_dev, ..NvOptions::default() }).map_err(|e| e.to_string())?, opts(args.ctx)).map_err(|e| format!("draft model {dpath}: {e}"))?;
+    let f: Box<dyn Forward> = if args.backend == "gpu2" {
+        let be = decodrs_gpu::nv2::Nv2Backend::with_options(Default::default()).map_err(|e| e.to_string())?;
+        let target = GpuModel::load_with(path, be, opts(args.ctx)).map_err(|e| e.to_string())?;
+        Box::new(DraftPair::new(target, draft, n)?)
+    } else {
+        let target = GpuModel::load_with(path, NvBackend::new().map_err(|e| e.to_string())?, opts(args.ctx)).map_err(|e| e.to_string())?;
+        Box::new(DraftPair::new(target, draft, n)?)
+    };
+    eprintln!("srv    load_model: draft model {dpath}: up to {n} drafted token(s) per step");
+    Ok(f)
+}
+
 fn load_engine(args: &Args) -> Result<Arc<dyn Engine>, String> {
     let Some(path) = &args.model else {
         return Err("--model <gguf> is required (or use --mock)".into());
@@ -309,7 +347,12 @@ fn load_engine(args: &Args) -> Result<Arc<dyn Engine>, String> {
     if (args.parallel > 1 || inkling || qwen3) && args.backend != "cpu" {
         let devices: &[i32] = if args.backend == "gpu2" { &[0, 1] } else { &[decodrs_gpu::nv::NvOptions::default().device] };
         let route = if args.route == "affinity" { sched_engine::Route::Affinity } else { sched_engine::Route::Balance };
-        return sched_engine::load(&sched_engine::SchedArgs { path, n_ctx: args.ctx, parallel: args.parallel, snapshot_interval: args.snapshot_interval.unwrap_or(4096), devices, route, mirror: !args.no_mirror, shared_attention: !args.no_shared_attention, mixed_rows: args.mixed_rows });
+        let a = sched_engine::SchedArgs { path, n_ctx: args.ctx, parallel: args.parallel, snapshot_interval: args.snapshot_interval.unwrap_or(4096), devices, route, mirror: !args.no_mirror, shared_attention: !args.no_shared_attention, mixed_rows: args.mixed_rows };
+        // qwen35 on two cards: one replica per card (auto, replica) or one engine over both (split)
+        if args.backend == "gpu2" && args.placement == "split" && !inkling && !qwen3 {
+            return sched_engine::split(&a);
+        }
+        return sched_engine::load(&a);
     }
     if qwen3 {
         let devices: &[i32] = &[];
@@ -318,6 +361,17 @@ fn load_engine(args: &Args) -> Result<Arc<dyn Engine>, String> {
     if inkling {
         let devices: &[i32] = &[];
         return sched_ink::cpu_replica(&sched_engine::SchedArgs { path, n_ctx: args.ctx, parallel: args.parallel, snapshot_interval: args.snapshot_interval.unwrap_or(4096), devices, route: sched_engine::Route::Balance, mirror: false, shared_attention: false, mixed_rows: args.mixed_rows });
+    }
+    if let Some(dpath) = args.model_draft.as_deref().filter(|_| args.backend != "cpu" && want_draft(args).0) {
+        let forward = pair_forward(path, dpath, args)?;
+        let cache = CacheConfig {
+            max_snapshots: args.snapshots,
+            snapshot_interval: args.snapshot_interval.unwrap_or(4096),
+            prefill_chunk: args.prefill_chunk.unwrap_or(if args.backend == "gpu2" { 4096 } else { 512 }),
+            verbose: true,
+            ..CacheConfig::default()
+        };
+        return Ok(Arc::new(ModelEngine::from_gguf(path, forward, cache)?));
     }
     let forward: Box<dyn Forward> = match args.backend.as_str() {
         "cpu" => Box::new(CpuForward::load(path, args.ctx)?),

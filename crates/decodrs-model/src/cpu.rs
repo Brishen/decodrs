@@ -62,6 +62,9 @@ enum Weight {
     Ternary(TensorInfo),
     /// `[n_out][n_in]` f32. `bf16` records that the file stores BF16.
     Dense { w: Vec<f32>, bf16: bool },
+    /// Any other block-quantised type (Q5_K, Q6_K, ...), read from the mmap
+    /// and dequantised a slab of rows at a time on every use.
+    Quant(TensorInfo),
 }
 
 /// A bias-free linear layer `y = W x`, `W: [n_out][n_in]`.
@@ -192,11 +195,7 @@ impl CpuModel {
                     w: gguf.dequantize_f32(t)?,
                     bf16: t.ggml_type == ggml_type::BF16,
                 },
-                other => {
-                    return Err(ModelError::Unsupported(format!(
-                        "{name}: weight type {other} not supported by the CPU reference"
-                    )))
-                }
+                _ => Weight::Quant(t.clone()),
             };
             let fold = match &hp.hadamard {
                 Some(h) if h.weight_names.contains(name) => {
@@ -276,7 +275,9 @@ impl CpuModel {
         let output_norm = vec_f32("output_norm.weight", n_embd)?;
         // llama.cpp ties the head to the embedding table when output.weight is
         // absent; that table is latent here, so refuse rather than guess.
-        let output = linear("output.weight", n_embd, hp.n_vocab)?;
+        // (a block-quantised table is plain rows: tied to it, as llama.cpp does)
+        let tied = gguf.tensor("output.weight").is_none() && !matches!(tok_embd.ggml_type, ggml_type::PTQ1_0 | ggml_type::F32 | ggml_type::F16 | ggml_type::BF16);
+        let output = linear(if tied { "token_embd.weight" } else { "output.weight" }, n_embd, hp.n_vocab)?;
 
         Ok(Self {
             gguf,
@@ -683,6 +684,32 @@ impl CpuModel {
         a
     }
 
+    /// `y = W x` for a block-quantised `W` (`[n_out][n_in]` on disk), exact
+    /// f32 arithmetic on the dequantised weights. Rows are dequantised a slab
+    /// at a time, in parallel; the result is `[n_tok][n_out]`.
+    fn quant_matmul(&self, info: &TensorInfo, n_in: usize, n_out: usize, x: &[f32], n_tok: usize) -> Vec<f32> {
+        use rayon::prelude::*;
+        const SLAB: usize = 64;
+        let mut yt = vec![0.0f32; n_out * n_tok];
+        yt.par_chunks_mut(SLAB * n_tok).enumerate().for_each(|(i, y)| {
+            let r0 = i * SLAB;
+            let nr = y.len() / n_tok;
+            let w = self.gguf.dequantize_rows_f32(info, r0, nr).expect("dequantise rows of a checked tensor");
+            for (r, wrow) in w.chunks_exact(n_in).enumerate() {
+                for (t, xt) in x.chunks_exact(n_in).enumerate() {
+                    y[r * n_tok + t] = ops::dot(wrow, xt);
+                }
+            }
+        });
+        let mut y = vec![0.0f32; n_out * n_tok];
+        for r in 0..n_out {
+            for t in 0..n_tok {
+                y[t * n_out + r] = yt[r * n_tok + t];
+            }
+        }
+        y
+    }
+
     /// Apply several linear layers to the *same* activation `x`
     /// (`[n_tok][n_in]`). They must share the same input fold, which is then
     /// computed once (as is the Q8_0 quantisation in [`Numerics::GgmlCpu`]).
@@ -723,6 +750,7 @@ impl CpuModel {
                         ops::dense_matmul(w, l.n_in, l.n_out, &xr, n_tok)
                     }
                 }
+                Weight::Quant(info) => self.quant_matmul(info, l.n_in, l.n_out, &xr, n_tok),
             })
             .collect()
     }

@@ -111,6 +111,15 @@ impl Backend for Nv2Backend {
         Ok(())
     }
 
+    fn devices(&self) -> usize {
+        2
+    }
+
+    fn place_other(&mut self) -> Result<()> {
+        self.place ^= 1;
+        Ok(())
+    }
+
     fn replicas(&self) -> usize {
         1 + self.opts.replicate as usize
     }
@@ -340,6 +349,32 @@ impl Backend for Nv2Backend {
 
     fn gdn_delta_spec(&mut self, a: &GdnSpecArgs) -> Result<()> {
         self.gdn_delta_spec_impl(a)
+    }
+
+    // ------------------------------- the multi-sequence pass's per-row ops
+
+    fn store_f16_rows(&mut self, x: View, dsts: &[View], n: usize) -> Result<()> {
+        self.store_f16_rows_impl(x, dsts, n)
+    }
+
+    fn conv_silu_rows(&mut self, x: View, states: &[View], kernel: View, y: View, ch: usize, ks: usize) -> Result<()> {
+        self.conv_silu_rows_impl(x, states, kernel, y, ch, ks)
+    }
+
+    fn gdn_delta_rows(&mut self, a: &GdnArgs, gate_stride: usize, states: &[View]) -> Result<()> {
+        self.gdn_delta_rows_impl(a, gate_stride, states)
+    }
+
+    fn rope_rows(&mut self, x: View, table: View, pos: &[u32], n_head: usize, hd: usize, n_rot: usize) -> Result<()> {
+        self.rope_rows_impl(x, table, pos, n_head, hd, n_rot)
+    }
+
+    fn attention_paged(&mut self, a: &AttnArgs, pg: &crate::PagedKv, decode: bool) -> Result<()> {
+        self.attention_paged_impl(a, pg, decode)
+    }
+
+    fn attention_shared(&mut self, a: &AttnArgs, pg: &crate::PagedKv, seqs: &[crate::SeqKv], shared_keys: usize) -> Result<()> {
+        self.attention_shared_impl(a, pg, seqs, shared_keys)
     }
 
     // ---------------------------------------------- fused ops, sampling

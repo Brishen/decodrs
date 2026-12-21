@@ -432,6 +432,19 @@ pub trait Backend {
         Ok(())
     }
 
+    /// How many devices the backend spans ([`Backend::place_hint`] puts
+    /// weights on one of them). 1 for a single-device backend.
+    fn devices(&self) -> usize {
+        1
+    }
+
+    /// Load the weights from now on onto the next device after the one the
+    /// last [`Backend::place_hint`] chose (until the next hint): for a
+    /// matrix split across devices. A no-op for single-device backends.
+    fn place_other(&mut self) -> Result<()> {
+        Ok(())
+    }
+
     /// How many devices hold a full copy of the PTQ1_0 weights, so that ops
     /// can be steered to any of them with [`Backend::on_replica`]. 1 unless
     /// the backend spans devices and was asked to replicate.

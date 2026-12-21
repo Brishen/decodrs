@@ -46,7 +46,7 @@ impl NvBackend {
         let cols = ops[0].w.cols;
         ops.len() <= MANY_MAX
             && ops.iter().all(|o| o.w.n_mat == 1 && o.w.scale.is_none() && o.w.cols == cols && mix_code(o.w.fmt).is_some())
-            && ops.iter().all(|o| self.q_kind(o.w.fmt, o.w.rows, false, n_rows) == QKernels::Mv)
+            && ops.iter().all(|o| self.q_kind(o.w.fmt, o.w.rows, o.w.cols, false, n_rows) == QKernels::Mv)
     }
 
     /// The products can share one few-row launch.
@@ -54,7 +54,7 @@ impl NvBackend {
         let first = &ops[0].w;
         kernel(first.fmt, QVar::MvMany).is_some()
             && ops.iter().all(|o| o.w.n_mat == 1 && o.w.scale.is_none() && o.w.fmt.image() == first.fmt.image() && o.w.cols == first.cols)
-            && ops.iter().all(|o| self.q_kind(o.w.fmt, o.w.rows, false, n_rows) == QKernels::Mv)
+            && ops.iter().all(|o| self.q_kind(o.w.fmt, o.w.rows, o.w.cols, false, n_rows) == QKernels::Mv)
     }
 
     /// `linear_q_many` + `ink_linear_small` in one launch when both fit

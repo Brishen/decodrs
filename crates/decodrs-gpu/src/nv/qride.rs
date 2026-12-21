@@ -63,14 +63,14 @@ impl NvBackend {
     /// ride entries (else the three calls run as they are).
     fn ride_fits(&self, m: &QMoe) -> bool {
         let n = m.n_rows;
-        let single = |w: &QMat| w.n_mat == 1 && w.scale.is_none() && ride_code(w.fmt).is_some() && self.q_kind(w.fmt, w.rows, false, n) == QKernels::Mv;
+        let single = |w: &QMat| w.n_mat == 1 && w.scale.is_none() && ride_code(w.fmt).is_some() && self.q_kind(w.fmt, w.rows, w.cols, false, n) == QKernels::Mv;
         let (cols, nsh) = (m.glu.cols, m.sh_gate.rows);
         n >= 1
             && m.k >= 1
             && ride_kernel(m.glu.fmt, true).is_some()
             && ride_kernel(m.down.fmt, false).is_some()
             && self.glu_fused(&m.glu, true, n)
-            && self.q_kind(m.down.fmt, m.down.rows, true, n) == QKernels::Mv
+            && self.q_kind(m.down.fmt, m.down.rows, m.down.cols, true, n) == QKernels::Mv
             && m.down.cols == m.glu.rows / 2
             && [m.sh_gate, m.sh_up, m.sh_down].iter().all(single)
             && m.sh_gate.cols == cols

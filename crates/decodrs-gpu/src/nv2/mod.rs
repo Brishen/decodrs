@@ -37,6 +37,7 @@ mod ops_q4;
 mod args_q4;
 mod replica;
 mod route;
+mod rows;
 pub(crate) mod valid;
 
 use std::collections::HashMap;

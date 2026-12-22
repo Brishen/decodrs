@@ -13,7 +13,7 @@
 //!   concurrency cap (`--max-concurrent-per-key`) return OpenAI-style `429`
 //!   responses; the concurrency permit is held across streaming SSE bodies.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -99,18 +99,30 @@ pub fn parse_key_entry(raw: &str, fallback_label: String) -> Option<KeyEntry> {
 /// blank lines and lines starting with `#`.
 pub fn parse_key_file(text: &str) -> Vec<KeyEntry> {
     let mut out = Vec::new();
+    let mut used_labels = HashSet::new();
     let mut unnamed = 0usize;
     for line in text.lines() {
         let s = line.trim();
         if s.is_empty() || s.starts_with('#') {
             continue;
         }
-        let fallback = format!("file-{}", unnamed + 1);
-        if let Some(entry) = parse_key_entry(s, fallback) {
-            if entry.label.starts_with("file-") {
-                unnamed += 1;
+        let mut next_fallback = || loop {
+            unnamed += 1;
+            let cand = format!("file-{unnamed}");
+            if !used_labels.contains(&cand) {
+                return cand;
             }
+        };
+        let fallback = next_fallback();
+        if let Some(entry) = parse_key_entry(s, fallback.clone()) {
+            if entry.label != fallback {
+                // Explicit label was used; rewind the unnamed counter so bare keys stay sequential.
+                unnamed -= 1;
+            }
+            used_labels.insert(entry.label.clone());
             out.push(entry);
+        } else {
+            unnamed -= 1;
         }
     }
     out
@@ -124,9 +136,9 @@ pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     for i in 0..n {
         let x = a.get(i).copied().unwrap_or(0) as usize;
         let y = b.get(i).copied().unwrap_or(0) as usize;
-        diff |= x ^ y;
+        diff = std::hint::black_box(diff | (x ^ y));
     }
-    diff == 0
+    std::hint::black_box(diff) == 0
 }
 
 /// Whether `token` equals any key (every key is compared, no early exit).
@@ -147,10 +159,47 @@ fn match_entries(entries: &[KeyEntry], token: &str) -> Option<String> {
     matched.map(|i| entries[i].label.clone())
 }
 
-struct FileKeys {
-    path: PathBuf,
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FileStamp {
     mtime: Option<SystemTime>,
     len: u64,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+}
+
+impl FileStamp {
+    fn from_meta(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Self {
+                mtime: meta.modified().ok(),
+                len: meta.len(),
+                dev: meta.dev(),
+                ino: meta.ino(),
+                ctime: meta.ctime(),
+                ctime_nsec: meta.ctime_nsec(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {
+                mtime: meta.modified().ok(),
+                len: meta.len(),
+            }
+        }
+    }
+}
+
+struct FileKeys {
+    path: PathBuf,
+    stamp: FileStamp,
     entries: Vec<KeyEntry>,
 }
 
@@ -175,28 +224,25 @@ impl FileKeys {
         let entries = parse_key_file(&text);
         Ok(Self {
             path,
-            mtime: meta.modified().ok(),
-            len: meta.len(),
+            stamp: FileStamp::from_meta(&meta),
             entries,
         })
     }
 
-    /// Re-read the file if its mtime or size changed. Emptying the file revokes
+    /// Re-read the file if its metadata stamp changed. Emptying the file revokes
     /// all file keys; transient read errors keep the previous snapshot.
     fn maybe_reload(&mut self) {
         let Ok(meta) = std::fs::metadata(&self.path) else {
             return;
         };
-        let mtime = meta.modified().ok();
-        let len = meta.len();
-        if mtime == self.mtime && len == self.len {
+        let stamp = FileStamp::from_meta(&meta);
+        if stamp == self.stamp {
             return;
         }
         match std::fs::read_to_string(&self.path) {
             Ok(text) => {
                 self.entries = parse_key_file(&text);
-                self.mtime = mtime;
-                self.len = len;
+                self.stamp = stamp;
                 crate::log_always!(
                     "srv  auth: reloaded {} API key(s) from {}",
                     self.entries.len(),
@@ -215,7 +261,7 @@ impl FileKeys {
 
 struct KeyStore {
     static_entries: Vec<KeyEntry>,
-    file: Option<Mutex<FileKeys>>,
+    file: Option<Arc<Mutex<FileKeys>>>,
 }
 
 impl KeyStore {
@@ -227,7 +273,7 @@ impl KeyStore {
             }
         }
         let file = match file_path {
-            Some(p) => Some(Mutex::new(FileKeys::load(p.to_path_buf())?)),
+            Some(p) => Some(Arc::new(Mutex::new(FileKeys::load(p.to_path_buf())?))),
             None => None,
         };
         Ok(Self { static_entries, file })
@@ -237,6 +283,7 @@ impl KeyStore {
         !self.static_entries.is_empty() || self.file.is_some()
     }
 
+    #[cfg(test)]
     fn authenticate(&self, token: &str) -> Option<String> {
         let static_hit = match_entries(&self.static_entries, token);
         let file_hit = match &self.file {
@@ -244,6 +291,26 @@ impl KeyStore {
                 let mut guard = f.lock().unwrap_or_else(|e| e.into_inner());
                 guard.maybe_reload();
                 match_entries(&guard.entries, token)
+            }
+            None => None,
+        };
+        static_hit.or(file_hit)
+    }
+
+    async fn authenticate_async(&self, token: &str) -> Option<String> {
+        let static_hit = match_entries(&self.static_entries, token);
+        let file_hit = match &self.file {
+            Some(f) => {
+                let f = Arc::clone(f);
+                let tok = token.to_string();
+                tokio::task::spawn_blocking(move || {
+                    let mut guard = f.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.maybe_reload();
+                    match_entries(&guard.entries, &tok)
+                })
+                .await
+                .ok()
+                .flatten()
             }
             None => None,
         };
@@ -425,7 +492,7 @@ async fn check(State(st): State<Arc<AuthState>>, mut req: Request, next: Next) -
             AuthHeader::Malformed => {
                 return unauthorized("Incorrect API key provided.");
             }
-            AuthHeader::Token(tok) => match st.store.authenticate(tok) {
+            AuthHeader::Token(tok) => match st.store.authenticate_async(tok).await {
                 Some(label) => Some(label),
                 None => return unauthorized("Incorrect API key provided."),
             },
@@ -638,6 +705,11 @@ mod tests {
         assert_eq!(entries[0], KeyEntry { label: "alice".into(), secret: "sk-aaa".into() });
         assert_eq!(entries[1], KeyEntry { label: "bob".into(), secret: "sk-bbb".into() });
         assert_eq!(entries[2], KeyEntry { label: "file-1".into(), secret: "sk-bare".into() });
+
+        // Explicit `file-1` followed by a bare key must not collide on the same bucket label.
+        let collision = parse_key_file("file-1:sk-explicit\nsk-bare\n");
+        assert_eq!(collision[0], KeyEntry { label: "file-1".into(), secret: "sk-explicit".into() });
+        assert_eq!(collision[1], KeyEntry { label: "file-2".into(), secret: "sk-bare".into() });
     }
 
     #[test]

@@ -218,16 +218,25 @@ impl Swapper {
             return Ok(r);
         }
         drop(r);
-        let mut w = self.slot.clone().write_owned().await;
-        // another request may have loaded it while this one waited
-        if !fits(&w) {
-            let want = name.unwrap_or(self.default_name()).to_string();
-            if let Some(old) = w.take() {
-                self.stop(old).await;
+        let sw = Arc::clone(self);
+        let want = name.map(str::to_string);
+        // Run the swap on a detached task so a disconnecting client cannot
+        // cancel stop()/start() mid-flight, leak GPU VRAM before child exit,
+        // or leave `status` stuck at "loading".
+        tokio::spawn(async move {
+            let mut w = sw.slot.clone().write_owned().await;
+            let fits_want = |s: &Slot| s.as_ref().is_some_and(|c| want.as_deref().is_none_or(|n| n == c.name) && c.alive());
+            if !fits_want(&w) {
+                let target = want.unwrap_or_else(|| sw.default_name().to_string());
+                if let Some(old) = w.take() {
+                    sw.stop(old).await;
+                }
+                *w = Some(sw.start(&target).await.map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?);
             }
-            *w = Some(self.start(&want).await.map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?);
-        }
-        Ok(w.downgrade())
+            Ok(w.downgrade())
+        })
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("swap task failed: {e}")))?
     }
 
     /// Start a child for `name` and wait until its `/health` answers.
@@ -438,6 +447,14 @@ fn dropped_header(h: &HeaderName) -> bool {
     )
 }
 
+/// Targeted JSON extractor for `"model"` that skips all other fields without
+/// allocating a full DOM for large (up to 64 MiB) request bodies.
+#[derive(serde::Deserialize)]
+struct ModelOnly {
+    #[serde(default)]
+    model: Option<Value>,
+}
+
 /// Every other route: to the child of the request's model.
 async fn forward(State(sw): State<Arc<Swapper>>, req: Request) -> Response {
     let (parts, body) = req.into_parts();
@@ -446,9 +463,9 @@ async fn forward(State(sw): State<Arc<Swapper>>, req: Request) -> Response {
         Err(e) => return error_response(StatusCode::BAD_REQUEST, &format!("cannot read the request body: {e}")),
     };
     // a body that is not JSON goes to the loaded model, which answers it
-    let name = serde_json::from_slice::<Value>(&body)
+    let name = serde_json::from_slice::<ModelOnly>(&body)
         .ok()
-        .and_then(|v| v.get("model").and_then(Value::as_str).filter(|s| !s.is_empty()).map(String::from))
+        .and_then(|v| v.model.and_then(|m| m.as_str().map(String::from)).filter(|s| !s.is_empty()))
         .or_else(|| query_model(parts.uri.query()));
     sw.touch();
     let guard = match sw.acquire(name.as_deref()).await {
@@ -457,15 +474,26 @@ async fn forward(State(sw): State<Arc<Swapper>>, req: Request) -> Response {
     };
     let child = guard.as_ref().expect("acquire returns a loaded slot");
     let path = parts.uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
+    if !path.starts_with('/') {
+        return error_response(StatusCode::BAD_REQUEST, "invalid request path");
+    }
     let mut up = axum::http::Request::builder().method(parts.method.clone()).uri(format!("http://127.0.0.1:{}{path}", child.port));
     for (k, v) in parts.headers.iter().filter(|(k, _)| !dropped_header(k)) {
         up = up.header(k, v);
     }
-    let up = up.body(Body::from(body)).expect("valid request");
+    let up = match up.body(Body::from(body)) {
+        Ok(r) => r,
+        Err(e) => return error_response(StatusCode::BAD_REQUEST, &format!("invalid request: {e}")),
+    };
     let res = match sw.client.request(up).await {
         Ok(r) => r,
         Err(e) => {
-            let why = if child.alive() { e.to_string() } else { "the model's server exited".into() };
+            let why = if child.alive() {
+                e.to_string()
+            } else {
+                sw.set_status(&child.name, None);
+                "the model's server exited".into()
+            };
             log_always!("srv  swap: error: model '{}': {why}", child.name);
             return error_response(StatusCode::BAD_GATEWAY, &format!("model '{}': {why}", child.name));
         }

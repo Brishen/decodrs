@@ -532,9 +532,10 @@ impl OutputParser {
             return true;
         }
         // Unexpected text inside a function block: skip to the next tag.
-        let skip = self.buf[1..]
+        let first = self.buf.chars().next().map_or(0, char::len_utf8);
+        let skip = self.buf[first..]
             .find('<')
-            .map(|p| p + 1)
+            .map(|p| p + first)
             .unwrap_or(self.buf.len());
         self.consume(skip);
         true
@@ -842,5 +843,26 @@ pub fn random_id() -> String {
     match IdGen::new() {
         IdGen::Random(mut s) => random_alnum(&mut s, 32),
         IdGen::Fixed(..) => unreachable!(),
+    }
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+
+    #[test]
+    fn st_args_handles_multibyte_utf8_without_panicking() {
+        let mut p = OutputParser::new(ParserConfig {
+            start_in_reasoning: false,
+            extract_reasoning: false,
+            parse_tool_calls: true,
+            tools: vec![],
+        });
+        // Multi-byte UTF-8 unexpected text inside <function=...> previously sliced &buf[1..] and panicked.
+        let _ = p.push("<tool_call>\n<function=demo>\n你好🎉<parameter=x>1</parameter>\n</function>\n</tool_call>");
+        let _ = p.finish();
+        let msg = p.into_message();
+        assert_eq!(msg.tool_calls.len(), 1);
+        assert_eq!(msg.tool_calls[0].name, "demo");
     }
 }

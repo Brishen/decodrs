@@ -115,15 +115,20 @@ pub(crate) async fn detokenize<E: Engine + ?Sized + 'static>(
         Ok(b) => b,
         Err(r) => return r,
     };
-    let toks: Vec<u32> = body
-        .get("tokens")
-        .and_then(|t| t.as_array())
-        .map(|a| {
-            a.iter()
-                .filter_map(|x| x.as_u64().map(|v| v as u32))
-                .collect()
-        })
-        .unwrap_or_default();
+    let toks: Vec<u32> = match body.get("tokens") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(a)) => {
+            let mut ids = Vec::with_capacity(a.len());
+            for x in a {
+                let Some(id) = x.as_u64().and_then(|v| u32::try_from(v).ok()) else {
+                    return error_response(StatusCode::BAD_REQUEST, "'tokens' must be an array of unsigned 32-bit integers");
+                };
+                ids.push(id);
+            }
+            ids
+        }
+        Some(_) => return error_response(StatusCode::BAD_REQUEST, "'tokens' must be an array of unsigned 32-bit integers"),
+    };
     let engine = st.engine.clone();
     match blocking(move || {
         let mut bytes = Vec::new();

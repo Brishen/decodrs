@@ -308,7 +308,10 @@ impl MetaValue {
     }
 
     pub fn as_u64(&self) -> Option<u64> {
-        self.as_i64().and_then(|v| u64::try_from(v).ok())
+        match *self {
+            MetaValue::U64(v) => Some(v),
+            _ => self.as_i64().and_then(|v| u64::try_from(v).ok()),
+        }
     }
 
     /// Any float scalar as f32.
@@ -436,9 +439,14 @@ impl<'a> Reader<'a> {
         })
     }
 
-    fn array(&mut self) -> Result<MetaArray, Error> {
+    fn array(&mut self, depth: usize) -> Result<MetaArray, Error> {
+        const MAX_ARRAY_DEPTH: usize = 32;
+        if depth >= MAX_ARRAY_DEPTH {
+            return Err(Error::Format("metadata array nesting too deep".into()));
+        }
         let ty = self.u32()?;
         let n = self.len()?;
+        let rem = self.buf.len().saturating_sub(self.pos);
         // fixed-size element types: bounds-check once, then convert
         macro_rules! fixed {
             ($variant:ident, $t:ty, $size:expr) => {{
@@ -464,16 +472,20 @@ impl<'a> Reader<'a> {
             6 => fixed!(F32, f32, 4),
             7 => MetaArray::Bool(self.take(n)?.iter().map(|&b| b != 0).collect()),
             8 => {
-                let mut v = Vec::with_capacity(n.min(1 << 24));
+                // Each GGUF string takes at least 8 bytes (u64 length prefix).
+                let cap = n.min(rem / 8).min(1 << 18);
+                let mut v = Vec::with_capacity(cap);
                 for _ in 0..n {
                     v.push(self.string()?);
                 }
                 MetaArray::Str(v)
             }
             9 => {
-                let mut v = Vec::with_capacity(n.min(1 << 16));
+                // Each nested array header takes at least 12 bytes (u32 type + u64 len).
+                let cap = n.min(rem / 12).min(1 << 16);
+                let mut v = Vec::with_capacity(cap);
                 for _ in 0..n {
-                    v.push(self.array()?);
+                    v.push(self.array(depth + 1)?);
                 }
                 MetaArray::Array(v)
             }
@@ -487,7 +499,7 @@ impl<'a> Reader<'a> {
     fn value(&mut self) -> Result<MetaValue, Error> {
         let ty = self.u32()?;
         if ty == 9 {
-            Ok(MetaValue::Array(self.array()?))
+            Ok(MetaValue::Array(self.array(0)?))
         } else {
             self.scalar(ty)
         }
@@ -527,7 +539,9 @@ impl GgufFile {
         let n_tensors = r.len()?;
         let n_kv = r.len()?;
 
-        let mut meta = Vec::with_capacity(n_kv.min(1 << 16));
+        // Each KV entry takes at least 12 bytes (8-byte key len + 4-byte value type).
+        let kv_cap = n_kv.min(r.buf.len().saturating_sub(r.pos) / 12).min(1 << 16);
+        let mut meta = Vec::with_capacity(kv_cap);
         let mut meta_index = HashMap::new();
         for _ in 0..n_kv {
             let key = r.string()?;
@@ -536,7 +550,9 @@ impl GgufFile {
             meta.push((key, value));
         }
 
-        let mut tensors = Vec::with_capacity(n_tensors.min(1 << 20));
+        // Each tensor header takes at least 24 bytes (name len + n_dims + ggml_type + offset).
+        let tensor_cap = n_tensors.min(r.buf.len().saturating_sub(r.pos) / 24).min(1 << 18);
+        let mut tensors = Vec::with_capacity(tensor_cap);
         for _ in 0..n_tensors {
             let name = r.string()?;
             let n_dims = r.u32()? as usize;
@@ -565,7 +581,10 @@ impl GgufFile {
         if alignment == 0 {
             return Err(Error::Format("general.alignment is 0".into()));
         }
-        let data_start = (r.pos as u64).div_ceil(alignment) * alignment;
+        let data_start = (r.pos as u64)
+            .div_ceil(alignment)
+            .checked_mul(alignment)
+            .ok_or_else(|| Error::Format("general.alignment overflows data_start".into()))?;
         let data_len = (mmap.len() as u64)
             .checked_sub(data_start)
             .ok_or_else(|| Error::Format("file ends before tensor data".into()))?;
@@ -580,7 +599,11 @@ impl GgufFile {
                 .map(|&j| tensors[j].offset)
                 .unwrap_or(data_len);
             let t = &mut tensors[i];
-            let n_el = t.dims.iter().product::<u64>();
+            let n_el = t
+                .dims
+                .iter()
+                .try_fold(1u64, |acc, &d| acc.checked_mul(d))
+                .ok_or_else(|| Error::Format(format!("tensor '{}': element count overflows u64", t.name)))?;
             t.nbytes = match type_block(t.ggml_type) {
                 Some((blk, bytes)) => {
                     if n_el % blk != 0 {
@@ -589,7 +612,9 @@ impl GgufFile {
                             t.name, n_el, blk
                         )));
                     }
-                    n_el / blk * bytes
+                    (n_el / blk)
+                        .checked_mul(bytes)
+                        .ok_or_else(|| Error::Format(format!("tensor '{}': byte size overflows u64", t.name)))?
                 }
                 None => next.saturating_sub(t.offset),
             };
@@ -727,14 +752,25 @@ impl GgufFile {
         &self.mmap[start..start + t.nbytes as usize]
     }
 
+    /// Byte range `(lo, hi)` within `self.mmap` aligned down to `page`, or `None` if out of bounds.
+    fn checked_page_range(&self, t: &TensorInfo, page: usize) -> Option<(usize, usize)> {
+        let start = usize::try_from(self.data_start.checked_add(t.offset)?).ok()?;
+        let nbytes = usize::try_from(t.nbytes).ok()?;
+        let hi = start.checked_add(nbytes)?;
+        if hi > self.mmap.len() {
+            return None;
+        }
+        let lo = start / page * page;
+        Some((lo, hi))
+    }
+
     /// Tell the kernel how tensor `t`'s pages will be read: `random` = small
     /// scattered reads (no readahead: a lookup table far larger than RAM),
     /// otherwise "will need soon" (start reading it in). A hint; errors are
     /// ignored.
     pub fn advise(&self, t: &TensorInfo, random: bool) {
         let page = 4096;
-        let start = (self.data_start + t.offset) as usize;
-        let (lo, hi) = (start / page * page, start + t.nbytes as usize);
+        let Some((lo, hi)) = self.checked_page_range(t, page) else { return };
         let advice = if random { memmap2::Advice::Random } else { memmap2::Advice::WillNeed };
         let _ = self.mmap.advise_range(advice, lo, hi - lo);
     }
@@ -754,12 +790,13 @@ impl GgufFile {
     /// touched. For a big lookup table read from a background thread.
     pub fn prefetch(&self, t: &TensorInfo) -> usize {
         let page = 4096;
-        let start = (self.data_start + t.offset) as usize;
-        let (lo, hi) = (start / page * page, start + t.nbytes as usize);
+        let Some((lo, hi)) = self.checked_page_range(t, page) else { return 0 };
         let _ = self.mmap.advise_range(memmap2::Advice::Sequential, lo, hi - lo);
         let mut acc = 0u8;
-        for i in (lo..hi).step_by(page) {
-            acc = acc.wrapping_add(unsafe { std::ptr::read_volatile(self.mmap.as_ptr().add(i)) });
+        let slice = &self.mmap[lo..hi];
+        for b in slice.iter().step_by(page) {
+            // SAFETY: `b` is a valid aligned reference into the read-only mmap slice.
+            acc = acc.wrapping_add(unsafe { std::ptr::read_volatile(b) });
         }
         let _ = self.mmap.advise_range(memmap2::Advice::Random, lo, hi - lo);
         std::hint::black_box(acc);
@@ -786,12 +823,15 @@ impl GgufFile {
     ) -> Result<Vec<f32>, Error> {
         let n_in = *t.dims.first().unwrap_or(&1) as usize;
         let total_rows = t.n_elements() as usize / n_in.max(1);
-        if row0 + n_rows > total_rows {
+        let row_end = row0.checked_add(n_rows).ok_or_else(|| {
+            Error::Format(format!("tensor '{}': row range overflows usize", t.name))
+        })?;
+        if row_end > total_rows {
             return Err(Error::Format(format!(
                 "tensor '{}': rows {}..{} out of range ({} rows)",
                 t.name,
                 row0,
-                row0 + n_rows,
+                row_end,
                 total_rows
             )));
         }
@@ -805,9 +845,23 @@ impl GgufFile {
                 t.name, n_in, blk
             )));
         }
-        let row_bytes = n_in / blk as usize * blk_bytes as usize;
-        let bytes = &self.tensor_bytes(t)[row0 * row_bytes..(row0 + n_rows) * row_bytes];
-        let mut out = vec![0.0f32; n_rows * n_in];
+        let row_bytes = (n_in / blk as usize)
+            .checked_mul(blk_bytes as usize)
+            .ok_or_else(|| Error::Format(format!("tensor '{}': row_bytes overflows usize", t.name)))?;
+        let byte_lo = row0
+            .checked_mul(row_bytes)
+            .ok_or_else(|| Error::Format(format!("tensor '{}': byte offset overflows usize", t.name)))?;
+        let byte_hi = row_end
+            .checked_mul(row_bytes)
+            .ok_or_else(|| Error::Format(format!("tensor '{}': byte end overflows usize", t.name)))?;
+        let all = self.tensor_bytes(t);
+        let bytes = all.get(byte_lo..byte_hi).ok_or_else(|| {
+            Error::Format(format!("tensor '{}': byte range {}..{} exceeds tensor length {}", t.name, byte_lo, byte_hi, all.len()))
+        })?;
+        let n_out = n_rows
+            .checked_mul(n_in)
+            .ok_or_else(|| Error::Format(format!("tensor '{}': output size overflows usize", t.name)))?;
+        let mut out = vec![0.0f32; n_out];
         self.dequantize_into(t, bytes, &mut out)?;
         Ok(out)
     }
@@ -991,6 +1045,40 @@ mod tests {
         b.truncate(60);
         File::create(&path).unwrap().write_all(&b).unwrap();
         assert!(matches!(GgufFile::open(&path), Err(Error::Format(_))));
+
+        // huge n_tensors / n_kv header must not OOM
+        let mut bad_counts = Vec::new();
+        bad_counts.extend_from_slice(b"GGUF");
+        bad_counts.extend_from_slice(&3u32.to_le_bytes());
+        bad_counts.extend_from_slice(&(1u64 << 40).to_le_bytes());
+        bad_counts.extend_from_slice(&(1u64 << 40).to_le_bytes());
+        File::create(&path).unwrap().write_all(&bad_counts).unwrap();
+        assert!(matches!(GgufFile::open(&path), Err(Error::Format(_))));
+
+        // deeply nested array must fail cleanly instead of overflowing the stack
+        let mut nested = Vec::new();
+        nested.extend_from_slice(b"GGUF");
+        nested.extend_from_slice(&3u32.to_le_bytes());
+        nested.extend_from_slice(&0u64.to_le_bytes()); // n_tensors
+        nested.extend_from_slice(&1u64.to_le_bytes()); // n_kv
+        nested.extend_from_slice(&1u64.to_le_bytes()); // key len
+        nested.push(b'k');
+        nested.extend_from_slice(&9u32.to_le_bytes()); // array value
+        for _ in 0..64 {
+            nested.extend_from_slice(&9u32.to_le_bytes()); // elem type = array
+            nested.extend_from_slice(&1u64.to_le_bytes()); // len = 1
+        }
+        File::create(&path).unwrap().write_all(&nested).unwrap();
+        assert!(matches!(GgufFile::open(&path), Err(Error::Format(_))));
+
+        // MetaValue::as_u64 preserves values > i64::MAX
+        assert_eq!(MetaValue::U64(u64::MAX).as_u64(), Some(u64::MAX));
+
+        // prefetch on out-of-bounds TensorInfo must not UB
+        let g = open_synth();
+        let oob = TensorInfo { name: "bad".into(), dims: vec![1], ggml_type: 0, offset: u64::MAX - 8, nbytes: 64 };
+        assert_eq!(g.prefetch(&oob), 0);
+
         std::fs::remove_file(&path).ok();
     }
 

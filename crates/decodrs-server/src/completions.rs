@@ -63,7 +63,16 @@ pub(crate) async fn completions<E: Engine + ?Sized + 'static>(State(st): State<A
                 Err(r) => return r,
             }
         }
-        Some(Value::Array(a)) if a.iter().all(|x| x.is_u64()) => a.iter().map(|x| x.as_u64().unwrap_or(0) as u32).collect(),
+        Some(Value::Array(a)) => {
+            let mut ids = Vec::with_capacity(a.len());
+            for x in a {
+                let Some(id) = x.as_u64().and_then(|v| u32::try_from(v).ok()) else {
+                    return error_response(StatusCode::BAD_REQUEST, "'prompt' token ids must be unsigned 32-bit integers");
+                };
+                ids.push(id);
+            }
+            ids
+        }
         _ => return error_response(StatusCode::BAD_REQUEST, "'prompt' must be a string or an array of token ids"),
     };
     let n_ctx = st.engine.n_ctx();

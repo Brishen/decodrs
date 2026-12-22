@@ -151,7 +151,7 @@ impl Sampler {
     /// Draw one token from `logits` (length = n_vocab).
     pub fn sample(&mut self, logits: &[f32], p: &SamplingParams, rng: &mut Rng) -> u32 {
         assert!(!logits.is_empty(), "empty logits");
-        if p.temperature <= 0.0 {
+        if !(p.temperature > 0.0) || !p.temperature.is_finite() {
             // temp_ext(t <= 0) keeps only the max; every earlier stage keeps the max too.
             // llama.cpp still draws once in `dist`; keep the RNG stream aligned likewise.
             let _ = rng.next_f64();
@@ -177,7 +177,7 @@ impl Sampler {
     /// needs every logit. This is the `k` to pass to
     /// [`decodrs_api::Forward::eval_k`].
     pub fn needs_top(p: &SamplingParams, n_vocab: usize) -> usize {
-        if p.temperature <= 0.0 {
+        if !(p.temperature > 0.0) || !p.temperature.is_finite() {
             1
         } else if p.top_k == 0 || p.top_k >= n_vocab {
             0
@@ -197,7 +197,7 @@ impl Sampler {
         assert!(!cands.is_empty(), "empty logits");
         self.cands.clear();
         self.cands.extend(cands.iter().map(|&(id, l)| Cand { logit: clean(l), id }));
-        if p.temperature <= 0.0 {
+        if !(p.temperature > 0.0) || !p.temperature.is_finite() {
             let _ = rng.next_f64();
             let mut best = self.cands[0];
             for c in &self.cands[1..] {
@@ -236,7 +236,7 @@ impl Sampler {
     ///
     /// Returns `(accepted, emitted_token)`.
     pub fn verify_draft_logits(&mut self, logits: &decodrs_api::Logits, draft: u32, p: &SamplingParams, rng: &mut Rng) -> (bool, u32) {
-        if p.temperature <= 0.0 {
+        if !(p.temperature > 0.0) || !p.temperature.is_finite() {
             let tok = self.sample_logits(logits, p, rng);
             return (tok == draft, tok);
         }
@@ -380,8 +380,10 @@ impl Sampler {
         let max_l = logits
             .iter()
             .fold(f32::NEG_INFINITY, |m, &x| m.max(clean(x)));
-        let top_p_on = p.top_p < 1.0;
-        let min_p_on = p.min_p > 0.0;
+        let top_p = if p.top_p.is_finite() { p.top_p.clamp(0.0, 1.0) } else { 1.0 };
+        let min_p = if p.min_p.is_finite() { p.min_p.clamp(0.0, 1.0) } else { 0.0 };
+        let top_p_on = top_p < 1.0;
+        let min_p_on = min_p > 0.0;
         if !top_p_on && !min_p_on {
             // dist over the whole vocabulary; order does not change the distribution.
             self.cands.clear();
@@ -406,7 +408,11 @@ impl Sampler {
         // Both filters keep a prefix of the sorted order.
         if min_p_on {
             // The kept set is within {logit >= max + ln(min_p)}.
-            self.collect_sorted(logits, max_l + p.min_p.ln());
+            self.collect_sorted(logits, max_l + min_p.ln());
+            if self.cands.is_empty() {
+                let best = argmax(logits);
+                self.cands.push(Cand { logit: clean(logits[best as usize]), id: best });
+            }
             self.apply_top_p_min_p(p, total);
             return;
         }
@@ -456,22 +462,24 @@ impl Sampler {
             return true;
         }
         let max_l = c[0].logit;
+        let top_p = if p.top_p.is_finite() { p.top_p.clamp(0.0, 1.0) } else { 1.0 };
+        let min_p = if p.min_p.is_finite() { p.min_p.clamp(0.0, 1.0) } else { 0.0 };
         let mut reached = true;
-        if p.top_p < 1.0 {
+        if top_p < 1.0 {
             let sum = total.unwrap_or_else(|| c.iter().map(|x| (x.logit - max_l).exp()).sum());
             let mut cum = 0.0f32;
             reached = false;
             for i in 0..c.len() {
                 cum += (c[i].logit - max_l).exp() / sum;
-                if cum >= p.top_p {
+                if cum >= top_p {
                     c.truncate(i + 1);
                     reached = true;
                     break;
                 }
             }
         }
-        if p.min_p > 0.0 {
-            let thr = max_l + p.min_p.ln();
+        if min_p > 0.0 {
+            let thr = max_l + min_p.ln();
             let keep = c.iter().skip(1).position(|x| x.logit < thr).map(|j| j + 1);
             if let Some(n) = keep {
                 c.truncate(n);
@@ -730,6 +738,30 @@ mod tests {
                 assert!((gp - wp).abs() < 0.012, "draft={draft} id={id}: got={gp} want={wp}");
             }
             assert_eq!(counts[4], 0, "draft={draft}: filtered-out token 4 must never be emitted");
+        }
+    }
+
+    #[test]
+    fn hostile_sampling_params_never_panic() {
+        let logits = [1.0f32, 3.0, 2.0, -5.0];
+        let dense = decodrs_api::Logits::Dense(logits.to_vec());
+        let mut s = Sampler::new();
+        let mut rng = Rng::new(7);
+        // min_p > 1.0 with top_k = 0 previously emptied self.cands and panicked in draw().
+        let p_min_p = sp(1.0, 0, 1.0, 2.0);
+        assert_eq!(s.sample(&logits, &p_min_p, &mut rng), 1);
+        let (acc, tok) = s.verify_draft_logits(&dense, 3, &p_min_p, &mut rng);
+        assert!(!acc && tok == 1);
+        // Non-finite temperature / top_p / min_p must not panic or produce NaN traps.
+        for p in [
+            sp(f32::INFINITY, 0, 1.0, 0.0),
+            sp(f32::NAN, 0, 1.0, 0.0),
+            sp(1.0, 0, f32::NAN, f32::INFINITY),
+        ] {
+            let tok = s.sample(&logits, &p, &mut rng);
+            assert!((tok as usize) < logits.len());
+            let (_, vtok) = s.verify_draft_logits(&dense, 0, &p, &mut rng);
+            assert!((vtok as usize) < logits.len());
         }
     }
 }

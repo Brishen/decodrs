@@ -639,7 +639,11 @@ impl Tokenizer {
             }
             let before = out.len();
             self.bpe_word(word, out);
-            cache.insert(word.to_vec(), out[before..].to_vec());
+            // Cap cached word byte length so huge adversarial runs cannot blow up RAM.
+            const WORD_CACHE_MAX_BYTES: usize = 256;
+            if word.len() <= WORD_CACHE_MAX_BYTES {
+                cache.insert(word.to_vec(), out[before..].to_vec());
+            }
         }
     }
 

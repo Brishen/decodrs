@@ -19,8 +19,21 @@ pub struct RequestOptions {
     pub params: GenParams,
 }
 
-fn as_f32(v: Option<&Value>) -> Option<f32> {
-    v.and_then(|x| x.as_f64()).map(|x| x as f32)
+fn parse_finite_f32(body: &Value, key: &str) -> Result<Option<f32>, String> {
+    let Some(v) = body.get(key) else {
+        return Ok(None);
+    };
+    if v.is_null() {
+        return Ok(None);
+    }
+    let Some(x) = v.as_f64() else {
+        return Err(format!("'{key}' must be a finite number"));
+    };
+    let f = x as f32;
+    if !f.is_finite() {
+        return Err(format!("'{key}' must be a finite number"));
+    }
+    Ok(Some(f))
 }
 
 /// Parse the request's sampling / stopping options; missing fields take `defaults`.
@@ -55,16 +68,25 @@ pub fn request_options(body: &Value, defaults: &GenParams) -> Result<RequestOpti
         Some(_) => return Err("'stop' must be a string or an array of strings".into()),
     };
     let mut params = defaults.clone();
-    if let Some(t) = as_f32(body.get("temperature")) {
+    if let Some(t) = parse_finite_f32(body, "temperature")? {
+        if t < 0.0 {
+            return Err("'temperature' must be >= 0".into());
+        }
         params.temperature = t;
     }
-    if let Some(p) = as_f32(body.get("top_p")) {
+    if let Some(p) = parse_finite_f32(body, "top_p")? {
+        if !(0.0..=1.0).contains(&p) || p == 0.0 {
+            return Err("'top_p' must be in (0, 1]".into());
+        }
         params.top_p = p;
     }
     if let Some(k) = body.get("top_k").and_then(|v| v.as_i64()) {
         params.top_k = k.max(0) as usize;
     }
-    if let Some(m) = as_f32(body.get("min_p")) {
+    if let Some(m) = parse_finite_f32(body, "min_p")? {
+        if !(0.0..=1.0).contains(&m) {
+            return Err("'min_p' must be in [0, 1]".into());
+        }
         params.min_p = m;
     }
     if let Some(s) = body.get("seed").and_then(|v| v.as_i64()) {

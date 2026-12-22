@@ -22,7 +22,8 @@ pub struct ToolScan {
     args_start: Option<usize>,
     /// Scan position / state inside the args object.
     pos: usize,
-    depth: i32,
+    /// Expected closing delimiters (`b'}'` or `b']'`) for open containers.
+    open: Vec<u8>,
     in_str: bool,
     esc: bool,
     args_end: Option<usize>,
@@ -40,7 +41,7 @@ impl ToolScan {
             began: false,
             args_start: None,
             pos: 0,
-            depth: 0,
+            open: Vec::new(),
             in_str: false,
             esc: false,
             args_end: None,
@@ -102,11 +103,13 @@ impl ToolScan {
                 }
             } else if c == b'"' {
                 self.in_str = true;
-            } else if c == b'{' || c == b'[' {
-                self.depth += 1;
+            } else if c == b'{' {
+                self.open.push(b'}');
+            } else if c == b'[' {
+                self.open.push(b']');
             } else if c == b'}' || c == b']' {
-                self.depth -= 1;
-                if self.depth == 0 {
+                self.open.pop();
+                if self.open.is_empty() {
                     self.args_end = Some(self.pos);
                 }
             }
@@ -115,11 +118,17 @@ impl ToolScan {
         let mut text = self.raw[self.emitted..upto].to_string();
         self.emitted = upto;
         if last && self.args_end.is_none() {
-            // truncated: close the open string and containers like llama.cpp's mapper
+            // truncated: close the open string and containers in LIFO order
             if self.in_str {
+                if self.esc {
+                    // Complete a dangling escape before closing the quote.
+                    text.push('\\');
+                }
                 text.push('"');
             }
-            text.push_str(&"}".repeat(self.depth.max(0) as usize));
+            for &closer in self.open.iter().rev() {
+                text.push(closer as char);
+            }
             self.args_end = Some(self.pos);
         }
         if !text.is_empty() {
@@ -199,4 +208,27 @@ fn string_end(b: &[u8], start: usize) -> Option<usize> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncated_array_and_trailing_escape_produce_valid_json() {
+        let mut s = ToolScan::new("demo");
+        let mut evs = s.push(r#"{"name":"demo","args":{"a":[1,2,"hi\"#);
+        evs.extend(s.finish());
+        let args: String = evs
+            .into_iter()
+            .filter_map(|e| match e {
+                ToolEvent::Args(t) => Some(t),
+                _ => None,
+            })
+            .collect();
+        let v: Value = serde_json::from_str(&args).unwrap_or_else(|e| panic!("invalid JSON {args:?}: {e}"));
+        assert_eq!(v["a"][0], 1);
+        assert_eq!(v["a"][1], 2);
+        assert_eq!(v["a"][2], "hi\\");
+    }
 }

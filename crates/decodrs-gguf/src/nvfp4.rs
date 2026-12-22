@@ -21,6 +21,7 @@ pub const NVFP4_VALUES: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, 
 /// 4 exponent bits (bias 7), 3 mantissa bits; 0 and 0x7F decode to zero and
 /// the top bit is ignored, as in the reference.
 pub fn ue4m3_scale(x: u8) -> f32 {
+    let x = x & 0x7F;
     if x == 0 || x == 0x7F {
         return 0.0;
     }
@@ -54,7 +55,9 @@ mod tests {
     #[test]
     fn scale_bytes() {
         assert_eq!(ue4m3_scale(0), 0.0);
+        assert_eq!(ue4m3_scale(0x80), 0.0);
         assert_eq!(ue4m3_scale(0x7F), 0.0);
+        assert_eq!(ue4m3_scale(0xFF), 0.0);
         assert_eq!(ue4m3_scale(7 << 3), 0.5); // exponent 0, mantissa 0: 1.0 * 0.5
         assert_eq!(ue4m3_scale((8 << 3) | 4), 1.5); // 1.5 * 2 * 0.5
         assert_eq!(ue4m3_scale(1), 2f32.powi(-10)); // subnormal

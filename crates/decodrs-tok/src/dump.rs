@@ -16,11 +16,12 @@ struct R<'a> {
 
 impl<'a> R<'a> {
     fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
-        if self.p + n > self.b.len() {
+        let end = self.p.checked_add(n).ok_or_else(|| "truncated vocab dump".to_string())?;
+        if end > self.b.len() {
             return Err("truncated vocab dump".into());
         }
-        let s = &self.b[self.p..self.p + n];
-        self.p += n;
+        let s = &self.b[self.p..end];
+        self.p = end;
         Ok(s)
     }
     fn u32(&mut self) -> Result<u32, String> {

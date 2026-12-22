@@ -590,3 +590,24 @@ async fn mock_default_script_calls_first_tool_then_answers() {
         .unwrap()
         .starts_with("Mock answer"));
 }
+
+#[tokio::test]
+async fn rejects_hostile_sampling_and_input_params() {
+    let app = app_with(mock("ok"));
+    for bad in [
+        json!({"messages": [{"role": "user", "content": "hi"}], "top_k": 0, "min_p": 2.0}),
+        json!({"messages": [{"role": "user", "content": "hi"}], "min_p": -0.1}),
+        json!({"messages": [{"role": "user", "content": "hi"}], "temperature": -1.0}),
+        json!({"messages": [{"role": "user", "content": "hi"}], "temperature": 1e300}),
+        json!({"messages": [{"role": "user", "content": "hi"}], "top_p": 0.0}),
+        json!({"messages": [{"role": "user", "content": "hi"}], "top_p": 1.5}),
+        json!({"messages": [], "add_generation_prompt": false}),
+    ] {
+        let (s, v) = post(&app, "/v1/chat/completions", bad.clone()).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "expected 400 for {bad}, got {v}");
+    }
+    let (s, v) = post(&app, "/v1/completions", json!({"prompt": [u64::from(u32::MAX) + 1]})).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "got {v}");
+    let (s, v) = post(&app, "/detokenize", json!({"tokens": [u64::from(u32::MAX) + 1]})).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "got {v}");
+}

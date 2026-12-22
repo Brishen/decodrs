@@ -78,10 +78,20 @@ fn text_content_arrays_reach_the_template_as_parts() {
 #[test]
 fn prefilled_assistant_with_tool_calls_is_refused() {
     let f = formatter(ChatDefaults::default());
-    let r = f.prepare(&json!({"messages": [{"role": "user", "content": "x"},
+    let err = f.prepare(&json!({"messages": [{"role": "user", "content": "x"},
         {"role": "assistant", "content": "", "tool_calls": [{"id": "1", "type": "function",
-            "function": {"name": "ls", "arguments": "{}"}}]}], "continue_final_message": true}));
-    assert!(r.is_err());
+            "function": {"name": "ls", "arguments": "{}"}}]}], "continue_final_message": true}))
+        .unwrap_err();
+    assert!(err.0.contains("tool calls"), "{err}");
+
+    // Parameterless tool call history (`arguments: null`) should parse as `{}` instead of failing.
+    let ok = f.prepare(&json!({"messages": [
+        {"role": "user", "content": "x"},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "1", "type": "function",
+            "function": {"name": "ping", "arguments": null}}]},
+        {"role": "tool", "tool_call_id": "1", "content": "pong"}
+    ]}));
+    assert!(ok.is_ok(), "{ok:?}");
 }
 
 #[test]

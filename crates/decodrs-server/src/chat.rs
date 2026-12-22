@@ -79,6 +79,9 @@ pub(crate) async fn chat_completions<E: Engine + ?Sized + 'static>(
         Err(r) => return r,
     };
     let n_ctx = st.engine.n_ctx();
+    if tokens.is_empty() {
+        return error_response(StatusCode::BAD_REQUEST, "rendered prompt is empty");
+    }
     if tokens.len() >= n_ctx {
         return json_response(
             StatusCode::BAD_REQUEST,

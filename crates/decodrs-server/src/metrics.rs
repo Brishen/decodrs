@@ -27,6 +27,21 @@ fn endpoint_label(path: &str) -> &'static str {
     ENDPOINTS.iter().copied().find(|e| *e == path).unwrap_or("other")
 }
 
+/// Escape a Prometheus text-format label value (`\`, `"`, and `\n`).
+fn escape_label_value(v: &str) -> String {
+    let mut out = String::with_capacity(v.len());
+    for c in v.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 #[derive(Default)]
 pub struct Metrics {
     requests: Mutex<BTreeMap<(&'static str, u16), u64>>,
@@ -93,7 +108,7 @@ impl Metrics {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .map(|((k, s), n)| (format!("{{key=\"{k}\",status=\"{s}\"}}"), *n as f64))
+            .map(|((k, s), n)| (format!("{{key=\"{}\",status=\"{s}\"}}", escape_label_value(k)), *n as f64))
             .collect();
         if !by_key.is_empty() {
             block("decodrs_requests_by_key_total", "Authenticated HTTP requests by API key label and status.", "counter", &by_key);
@@ -117,7 +132,7 @@ impl Metrics {
             let rows: Vec<(String, f64)> = engine
                 .iter()
                 .filter(|m| m.name == first.name)
-                .map(|m| (m.label.as_ref().map(|(k, v)| format!("{{{k}=\"{v}\"}}")).unwrap_or_default(), m.value))
+                .map(|m| (m.label.as_ref().map(|(k, v)| format!("{{{k}=\"{}\"}}", escape_label_value(v))).unwrap_or_default(), m.value))
                 .collect();
             block(first.name, first.help, if first.counter { "counter" } else { "gauge" }, &rows);
         }
@@ -166,4 +181,25 @@ async fn count(State(m): State<Arc<Metrics>>, req: Request, next: Next) -> Respo
 /// Count every request that reaches `app` (wrap it outermost, so 401s count).
 pub fn count_layer(app: Router, m: Arc<Metrics>) -> Router {
     app.layer(middleware::from_fn_with_state(m, count))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn escapes_prometheus_label_values() {
+        let m = Metrics::default();
+        let rendered = m.render(&[EngineMetric {
+            name: "decodrs_model_loaded",
+            help: "test",
+            counter: false,
+            label: Some(("model", "bad\"name\\with\nnewline".into())),
+            value: 1.0,
+        }]);
+        assert!(
+            rendered.contains(r#"decodrs_model_loaded{model="bad\"name\\with\nnewline"} 1"#),
+            "{rendered}"
+        );
+    }
 }

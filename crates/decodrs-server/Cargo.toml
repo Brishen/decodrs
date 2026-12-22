@@ -24,6 +24,7 @@ clap = { version = "4", features = ["derive", "env"] }
 serde_yaml_ng = "0.10"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
+serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "signal", "process"] }
 

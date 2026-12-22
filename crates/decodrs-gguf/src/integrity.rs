@@ -283,8 +283,12 @@ impl Sidecar {
         if file_size != expected_size {
             return Err(format!("{}: sidecar file_size {file_size} != shard size {expected_size}", p.display()));
         }
-        let n_blocks = (file_size as usize).div_ceil(BLOCK);
-        let want_len = HEADER_LEN + n_blocks * ENTRY_LEN;
+        let n_blocks = usize::try_from(file_size.div_ceil(BLOCK as u64))
+            .map_err(|_| format!("{}: sidecar block count overflows usize", p.display()))?;
+        let want_len = n_blocks
+            .checked_mul(ENTRY_LEN)
+            .and_then(|n| n.checked_add(HEADER_LEN))
+            .ok_or_else(|| format!("{}: sidecar expected length overflows usize", p.display()))?;
         if mmap.len() != want_len {
             return Err(format!("{}: sidecar length {} != expected {want_len}", p.display(), mmap.len()));
         }
@@ -337,9 +341,15 @@ impl Sidecar {
     fn diagnose_mismatch(&self, bi: usize, off: usize, cached: &[u8], got: BlockSum, want: BlockSum, label: &str) -> String {
         let disk = read_block_direct(&self.shard_path, off as u64, cached.len());
         match disk {
-            Ok(disk_bytes) => {
+            Ok((disk_bytes, used_direct)) => {
                 let disk_sum = sum_block(&disk_bytes);
-                let cause = if disk_sum == want {
+                let cause = if !used_direct {
+                    if disk_sum == want {
+                        "BAD PAGE IN RAM (fallback cached re-read matches sidecar)"
+                    } else {
+                        "CORRUPTION CAUSE UNKNOWN (O_DIRECT unavailable; fallback cached re-read also mismatches sidecar)"
+                    }
+                } else if disk_sum == want {
                     "BAD PAGE IN RAM (O_DIRECT disk block matches sidecar)"
                 } else if disk_sum == got {
                     "BAD BLOCK ON DISK (page cache matches O_DIRECT disk, both differ from sidecar)"
@@ -372,11 +382,15 @@ impl Sidecar {
 
 /// Read `len <= 4096` bytes at 4 KiB-aligned `off` bypassing the Linux page cache (`O_DIRECT`),
 /// falling back to a plain read if the filesystem does not support `O_DIRECT` (e.g. tmpfs).
-fn read_block_direct(path: &Path, off: u64, len: usize) -> Result<Vec<u8>, String> {
+/// Returns `(bytes, used_o_direct)`.
+fn read_block_direct(path: &Path, off: u64, len: usize) -> Result<(Vec<u8>, bool), String> {
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        const O_DIRECT: i32 = 0x4000;
+        #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
+        const O_DIRECT: i32 = 0o200000; // 0x10000 on ARM/ARM64 Linux
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
+        const O_DIRECT: i32 = 0o40000; // 0x4000 on x86/x86_64/riscv64 Linux
         if let Ok(mut f) = OpenOptions::new().read(true).custom_flags(O_DIRECT).open(path) {
             // Allocate a 4 KiB-aligned buffer for O_DIRECT
             let mut raw = vec![0u8; BLOCK * 2];
@@ -386,7 +400,7 @@ fn read_block_direct(path: &Path, off: u64, len: usize) -> Result<Vec<u8>, Strin
             if f.seek(SeekFrom::Start(off)).is_ok() {
                 if let Ok(n) = f.read(aligned) {
                     if n >= len {
-                        return Ok(aligned[..len].to_vec());
+                        return Ok((aligned[..len].to_vec(), true));
                     }
                 }
             }
@@ -396,7 +410,7 @@ fn read_block_direct(path: &Path, off: u64, len: usize) -> Result<Vec<u8>, Strin
     f.seek(SeekFrom::Start(off)).map_err(|e| e.to_string())?;
     let mut buf = vec![0u8; len];
     f.read_exact(&mut buf).map_err(|e| e.to_string())?;
-    Ok(buf)
+    Ok((buf, false))
 }
 
 #[cfg(test)]

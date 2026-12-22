@@ -62,15 +62,16 @@ impl<B: InklingOps + Send> BatchForward for InkBatch<B> {
         if rows.iter().any(|r| r.draft) {
             return Err("inkling: no drafting (BatchCaps::draft is false)".into());
         }
-        let pages: Vec<Vec<u32>> = rows.iter().map(|r| r.pages.iter().map(|p| p.0).collect()).collect();
-        let entries: Vec<InkEntry> = rows.iter().zip(&pages).map(|(r, p)| InkEntry { seq: r.seq.0, pos: r.pos, tokens: r.tokens, pages: p, logits: r.logits }).collect();
+        let entries: Vec<InkEntry> = rows
+            .iter()
+            .map(|r| InkEntry { seq: r.seq.0, pos: r.pos, tokens: r.tokens, pages: PageId::as_raw_slice(r.pages), logits: r.logits })
+            .collect();
         Ok(self.b.eval(&entries)?.into_iter().map(|logits| SeqOut { logits, draft: None }).collect())
     }
 
     fn draft_resolve(&mut self, _seq: SeqId, _accepted: bool) {}
 
     fn release(&mut self, pages: &[PageId], slots: &[SlotId]) {
-        let (p, s): (Vec<u32>, Vec<u32>) = (pages.iter().map(|x| x.0).collect(), slots.iter().map(|x| x.0).collect());
-        self.b.release(&p, &s);
+        self.b.release(PageId::as_raw_slice(pages), SlotId::as_raw_slice(slots));
     }
 }

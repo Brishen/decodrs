@@ -242,6 +242,7 @@ impl<B: Qwen4Ops> MtpSession<B> {
         }
         generated.push(first_tok);
         if !on_token(first_tok) || generated.len() >= max_tokens || pos + 1 >= n_ctx {
+            st.generated_tokens = generated.len();
             return Ok((generated, st));
         }
 
@@ -356,6 +357,7 @@ impl<B: Qwen4Ops> MtpSession<B> {
             cur_tok = next_tok;
         }
 
+        st.generated_tokens = generated.len();
         st.decode_ms = t_decode.elapsed().as_secs_f64() * 1000.0;
         Ok((generated, st))
     }

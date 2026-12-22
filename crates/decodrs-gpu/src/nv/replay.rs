@@ -103,6 +103,10 @@ impl Replay {
         let env = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u64>().ok());
         Replay { log_every: env("DECODRS_PASS_REPLAY_LOG").unwrap_or(0), seen_before: env("DECODRS_PASS_REPLAY_SEEN").map_or(SEEN_BEFORE_GRAPH, |v| v.max(1) as u32), ..Replay::default() }
     }
+
+    pub(crate) fn take_graphs(&mut self) -> Vec<GraphChain> {
+        self.cache.drain().map(|(_, (g, _))| g).collect()
+    }
 }
 
 fn signature(ls: &[Launch]) -> u64 {
@@ -114,10 +118,20 @@ fn signature(ls: &[Launch]) -> u64 {
     h.finish()
 }
 
+fn same_shapes(a: &[Launch], b: &[Launch]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.same_shape(y))
+}
+
 impl NvBackend {
-    /// Turn the recorded pass on or off (off flushes what is pending).
+    /// Turn the recorded pass on or off (off flushes what is pending and frees cached graphs).
     pub fn set_pass_replay(&mut self, on: bool) -> Result<()> {
+        self.enter()?;
         self.flush_deferred()?;
+        if let Some(mut old) = self.replay.take() {
+            for g in old.take_graphs() {
+                self.graph_free(g)?;
+            }
+        }
         self.replay = on.then(Replay::new);
         Ok(())
     }
@@ -136,6 +150,7 @@ impl NvBackend {
     /// model pauses for the passes that gain nothing from a graph.
     pub fn set_pass_replay_paused(&mut self, paused: bool) -> Result<()> {
         if self.replay.as_ref().is_some_and(|r| r.paused != paused) {
+            self.enter()?;
             self.flush_deferred()?;
             self.replay.as_mut().unwrap().paused = paused;
         }
@@ -175,7 +190,8 @@ impl NvBackend {
         if rep.pending.is_empty() {
             return Ok(());
         }
-        let pending = std::mem::take(&mut rep.pending);
+        self.enter()?;
+        let pending = std::mem::take(&mut self.replay.as_mut().unwrap().pending);
         // the launches go out with the recorder off (no recursion); each
         // was counted when it was recorded
         let mut rep = self.replay.take().unwrap();
@@ -193,16 +209,34 @@ impl NvBackend {
         }
         let key = signature(&pending);
         if pending.len() >= MIN_GRAPH {
-            if let Some((mut g, _)) = rep.cache.remove(&key) {
-                for (i, l) in pending.into_iter().enumerate() {
-                    if g.launches[i].args != l.args {
-                        self.graph_set_args(&mut g, i, l)?;
-                        rep.stats.updated_nodes += 1;
+            if let Some((mut g, used)) = rep.cache.remove(&key) {
+                if same_shapes(&g.launches, &pending) {
+                    let res = (|| -> Result<()> {
+                        for (i, l) in pending.into_iter().enumerate() {
+                            if g.launches[i].args != l.args {
+                                self.graph_set_args(&mut g, i, l)?;
+                                rep.stats.updated_nodes += 1;
+                            }
+                        }
+                        self.graph_replay(&g)?;
+                        Ok(())
+                    })();
+                    if let Err(e) = res {
+                        let _ = self.graph_free(g);
+                        return Err(e);
                     }
+                    rep.stats.replays += 1;
+                    rep.cache.insert(key, (g, rep.flushes));
+                    return Ok(());
                 }
-                self.graph_replay(&g)?;
-                rep.stats.replays += 1;
-                rep.cache.insert(key, (g, rep.flushes));
+                // Hash collision with a different launch sequence: put back the cached graph
+                // and run this sequence directly without panicking or mis-replaying.
+                rep.cache.insert(key, (g, used));
+                rep.stats.direct += pending.len() as u64;
+                for l in &pending {
+                    let args: Vec<Arg> = l.args.iter().map(|v| Arg::Ptr(*v)).collect();
+                    self.launch(l.name, l.grid, l.block, l.smem, &args)?;
+                }
                 return Ok(());
             }
             let n = rep.seen.entry(key).or_insert(0);
@@ -210,12 +244,18 @@ impl NvBackend {
             if *n >= rep.seen_before {
                 rep.seen.remove(&key);
                 let g = self.graph_chain(pending)?;
-                self.graph_replay(&g)?;
+                if let Err(e) = self.graph_replay(&g) {
+                    let _ = self.graph_free(g);
+                    return Err(e);
+                }
                 rep.stats.builds += 1;
                 if rep.cache.len() >= CACHE_MAX {
                     let old = *rep.cache.iter().min_by_key(|(_, (_, used))| *used).map(|(k, _)| k).unwrap();
                     let (g_old, _) = rep.cache.remove(&old).unwrap();
-                    self.graph_free(g_old)?;
+                    if let Err(e) = self.graph_free(g_old) {
+                        let _ = self.graph_free(g);
+                        return Err(e);
+                    }
                     rep.stats.evictions += 1;
                 }
                 rep.cache.insert(key, (g, rep.flushes));

@@ -15,7 +15,8 @@ pub(crate) const PF_ROWS: usize = 32;
 
 /// The process-wide default: on unless `DECODRS_Q3_ATTN_PF=0`.
 fn pf_default() -> bool {
-    std::env::var("DECODRS_Q3_ATTN_PF").map_or(true, |v| v != "0")
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("DECODRS_Q3_ATTN_PF").map_or(true, |v| v != "0"))
 }
 
 /// Pointers and sizes of one launch.

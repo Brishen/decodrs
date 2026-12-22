@@ -7,12 +7,11 @@ use crate::{Backend, Error, GdnArgs, Result, View};
 
 impl NvBackend {
     /// Device table of the rows' offsets (bytes, from row 0's view) into
-    /// the buffer they share. `slot` 0: recurrent states, 1: key/value
-    /// caches. The offsets are the same for every layer of a pass (and, for
-    /// sequences that advance together, for every pass), so a table is
-    /// uploaded only when they change.
+    /// the buffer they share. `slot` 0: conv states, 1: key/value caches,
+    /// 2: GDN states. Keeping conv and GDN in separate slots avoids two
+    /// `cuCtxSynchronize()` stalls per GDN layer when their offsets differ.
     fn rows_rel(&mut self, slot: usize, views: &[View]) -> Result<u64> {
-        const NAMES: [&str; 2] = ["rows_rel0", "rows_rel1"];
+        const NAMES: [&str; 3] = ["rows_rel0", "rows_rel1", "rows_rel2"];
         let base = views[0];
         if views.iter().any(|s| s.buf != base.buf) {
             return Err(Error::Shape("rows: the sequences' states (or caches) must live in one buffer".into()));
@@ -83,7 +82,7 @@ impl NvBackend {
         for st in states {
             self.ptr_f32(*st, hv * s * s)?;
         }
-        let prel = self.rows_rel(0, states)?;
+        let prel = self.rows_rel(2, states)?;
         let w = 2 * hk * s + hv * s;
         let args = [
             Arg::Ptr(self.ptr_f32(a.qkv, n * w)?),

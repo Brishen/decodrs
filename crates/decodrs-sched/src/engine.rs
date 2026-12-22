@@ -37,6 +37,7 @@ impl SchedThread {
             .name("decodrs-sched".into())
             .spawn(move || {
                 let mut s = Scheduler::new(fwd.caps(), cfg, is_eog, Arc::new(WallClock::default()));
+                g.update(&s);
                 let mut clock = StepClock::from_env();
                 let mut timed = Timed::new(fwd);
                 let fwd = &mut timed;
@@ -48,7 +49,17 @@ impl SchedThread {
                             c.idle(fwd, &mut s.timing);
                         }
                     }
-                    let first = if s.is_idle() { rx.recv().ok() } else { None };
+                    let first = if s.is_idle() {
+                        match rx.recv() {
+                            Ok(m) => Some(m),
+                            Err(_) => {
+                                open = false;
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    };
                     for m in first.into_iter().chain(std::iter::from_fn(|| rx.try_recv().ok())) {
                         match m {
                             Msg::Submit(p, params, sink) => {
@@ -59,6 +70,7 @@ impl SchedThread {
                     }
                     if !open {
                         s.fail_all(fwd, "the scheduler is shutting down");
+                        g.update(&s);
                         break;
                     }
                     s.step(fwd);

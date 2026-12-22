@@ -95,8 +95,14 @@ macro_rules! cuda_api {
                     Err(_) => vec!["libcuda.so.1".into(), "/usr/lib/libcuda.so.1".into(), "/usr/lib/x86_64-linux-gnu/libcuda.so.1".into(), "libcuda.so".into()],
                 };
                 for n in names {
-                    let c = CString::new(n.clone()).unwrap();
-                    lib = unsafe { dlopen(c.as_ptr(), RTLD_NOW | RTLD_GLOBAL) };
+                    let c = match CString::new(n.as_str()) {
+                        Ok(c) => c,
+                        Err(_) => {
+                            tried.push(n);
+                            continue;
+                        }
+                    };
+                    lib = unsafe { dlopen(c.as_ptr(), RTLD_NOW) };
                     if !lib.is_null() { break; }
                     tried.push(n);
                 }

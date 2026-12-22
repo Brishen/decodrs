@@ -559,7 +559,7 @@ impl Session {
                 Some(t) => t,
                 None => self.sampler.sample_logits(&logits, &sp, &mut rng),
             };
-            if is_eog(tok) {
+            if !params.ignore_eos && is_eog(tok) {
                 break StopReason::Eos;
             }
             n_gen += 1;
@@ -569,9 +569,10 @@ impl Session {
             if n_gen >= params.max_tokens || self.seq.len() >= n_ctx {
                 break StopReason::Length;
             }
-            // every drafted token needs a context position of its own
+            // every drafted token needs a context position and a remaining max_tokens slot
             let room = n_ctx.saturating_sub(self.seq.len() + 1);
-            let want = if params.draft { self.fwd.max_drafts().min(params.draft_max).min(room) } else { 0 };
+            let gen_room = params.max_tokens.saturating_sub(n_gen + 1);
+            let want = if params.draft { self.fwd.max_drafts().min(params.draft_max).min(room).min(gen_room) } else { 0 };
             let drafts = if want == 0 {
                 Vec::new()
             } else {
@@ -615,7 +616,7 @@ impl Session {
                     sampled = Some(next);
                     break;
                 }
-                stop = if is_eog(next) {
+                stop = if !params.ignore_eos && is_eog(next) {
                     Some(StopReason::Eos)
                 } else {
                     n_gen += 1;

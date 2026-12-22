@@ -50,6 +50,18 @@ pub struct GraphChain {
     pub instantiate_s: f64,
 }
 
+impl GraphChain {
+    /// Destroy the underlying CUDA graph handles assuming the owning context is current and synchronized.
+    pub(crate) unsafe fn destroy_raw(self, cu: &super::ffi::Cuda) {
+        if !self.exec.is_null() {
+            (cu.graph_exec_destroy)(self.exec);
+        }
+        if !self.graph.is_null() {
+            (cu.graph_destroy)(self.graph);
+        }
+    }
+}
+
 /// Per-launch costs measured by [`NvBackend::launch_floor_study`] (us).
 #[derive(Clone, Debug)]
 pub struct FloorStudy {
@@ -102,19 +114,30 @@ impl NvBackend {
         for l in &launches {
             let mut node: CUgraphNode = std::ptr::null_mut();
             let deps = nodes.last().copied();
-            let r = with_params(l, |p| -> Result<i32> {
+            let res = with_params(l, |p| -> Result<i32> {
                 let kp = self.node_params(l, p)?;
                 Ok(unsafe { (self.cu.graph_add_kernel_node)(&mut node, graph, deps.as_ref().map_or(std::ptr::null(), |d| d as *const CUgraphNode), deps.is_some() as usize, &kp) })
-            })?;
-            if r != 0 {
-                return Err(Error::Device(format!("cuGraphAddKernelNode: {}", self.cu.describe(r))));
+            });
+            match res {
+                Ok(0) => nodes.push(node),
+                Ok(r) => {
+                    unsafe { (self.cu.graph_destroy)(graph); }
+                    return Err(Error::Device(format!("cuGraphAddKernelNode: {}", self.cu.describe(r))));
+                }
+                Err(e) => {
+                    unsafe { (self.cu.graph_destroy)(graph); }
+                    return Err(e);
+                }
             }
-            nodes.push(node);
         }
         let build_s = t0.elapsed().as_secs_f64();
         let t1 = Instant::now();
         let mut exec: CUgraphExec = std::ptr::null_mut();
-        cu!(self, (self.cu.graph_instantiate)(&mut exec, graph, 0));
+        let r = unsafe { (self.cu.graph_instantiate)(&mut exec, graph, 0) };
+        if r != 0 {
+            unsafe { (self.cu.graph_destroy)(graph); }
+            return Err(Error::Device(format!("cuGraphInstantiateWithFlags: {}", self.cu.describe(r))));
+        }
         Ok(GraphChain { graph, exec, nodes, launches, build_s, instantiate_s: t1.elapsed().as_secs_f64() })
     }
 
@@ -128,6 +151,7 @@ impl NvBackend {
 
     /// New argument values for node `i` (same kernel and shape).
     pub fn graph_set_args(&mut self, g: &mut GraphChain, i: usize, l: Launch) -> Result<()> {
+        self.enter()?;
         if !g.launches[i].same_shape(&l) {
             return Err(Error::Shape(format!("graph node {i}: {} cannot become {}", g.launches[i].name, l.name)));
         }

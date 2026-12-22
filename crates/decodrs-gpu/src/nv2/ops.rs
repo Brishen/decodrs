@@ -142,6 +142,22 @@ impl Backend for Nv2Backend {
     fn set_upload_label(&mut self, label: &str) {
         self.nv.iter_mut().for_each(|n| n.set_upload_label(label));
     }
+    fn set_rows_exact(&mut self, on: bool) {
+        self.nv.iter_mut().for_each(|n| n.set_rows_exact(on));
+    }
+    fn set_fixed_point(&mut self, on: bool) {
+        self.nv.iter_mut().for_each(|n| n.set_fixed_point(on));
+    }
+    fn note_resident(&mut self, dst: View, data: &[u8], what: &str) {
+        if let Ok(e) = self.entry(dst.buf) {
+            let inners = e.inner;
+            for (d, inner) in inners.into_iter().enumerate() {
+                if let Some(ib) = inner {
+                    self.nv[d].note_resident(ib.at(dst.off), data, what);
+                }
+            }
+        }
+    }
     fn verify_resident(&mut self) -> Result<(usize, Vec<String>)> {
         let (mut bytes, mut bad) = (0, Vec::new());
         for n in self.nv.iter_mut() {
@@ -409,5 +425,15 @@ impl Backend for Nv2Backend {
         let x = self.rd(d, x, n * 4)?;
         self.cur = d;
         self.nv[d].argmax(x, n)
+    }
+
+    fn argmax_rows(&mut self, x: View, n: usize, n_rows: usize) -> Result<Vec<u32>> {
+        if n_rows == 0 {
+            return Ok(Vec::new());
+        }
+        let d = self.pick(x)?;
+        let x = self.rd(d, x, n * n_rows * 4)?;
+        self.cur = d;
+        self.nv[d].argmax_rows(x, n, n_rows)
     }
 }

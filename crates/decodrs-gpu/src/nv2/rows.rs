@@ -69,6 +69,9 @@ impl Nv2Backend {
     }
 
     pub(crate) fn attention_shared_impl(&mut self, a: &AttnArgs, pg: &PagedKv, seqs: &[SeqKv], shared_keys: usize) -> Result<()> {
+        if seqs.is_empty() {
+            return Ok(());
+        }
         let d = self.pick(a.q)?;
         let qn = seqs.len() * a.n_head * a.hd * 4;
         let q = self.rd(d, a.q, qn)?;

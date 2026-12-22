@@ -262,3 +262,11 @@ impl Nv2Backend {
         }
     }
 }
+
+impl Drop for Nv2Backend {
+    fn drop(&mut self) {
+        // Drain both devices before `nv[0]` and `nv[1]` drop sequentially so
+        // async cross-device peer copies cannot read freed memory/contexts.
+        let _ = self.drain();
+    }
+}

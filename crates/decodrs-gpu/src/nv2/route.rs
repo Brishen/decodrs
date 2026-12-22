@@ -87,7 +87,10 @@ impl Nv2Backend {
 
     fn check(&self, v: View, bytes: usize) -> Result<()> {
         let e = self.entry(v.buf)?;
-        if v.off + bytes > e.size {
+        let end = v.off.checked_add(bytes).ok_or_else(|| {
+            shape(format!("{} bytes at offset {} overflow buffer bounds", bytes, v.off))
+        })?;
+        if end > e.size {
             return Err(shape(format!("{} bytes at offset {} exceed buffer of {} bytes", bytes, v.off, e.size)));
         }
         Ok(())

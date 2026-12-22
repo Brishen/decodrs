@@ -42,7 +42,7 @@ impl NvBackend {
         let u = m.sh_gu.add_f32(n * nsh);
         let sh = [QLinear { w: m.sh_gate, x: m.x, y: m.sh_gu }, QLinear { w: m.sh_up, x: m.x, y: u }];
         let r1_fp4 = n == 1
-            && !std::env::var("DECODRS_QMV_R1").is_ok_and(|v| v == "0")
+            && super::qmv::qmv_r1_enabled()
             && m.sh_gate.fmt == QFmt::Q8_0
             && m.sh_up.fmt == QFmt::Q8_0
             && m.sh_down.fmt == QFmt::Q8_0;

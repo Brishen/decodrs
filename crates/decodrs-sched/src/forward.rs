@@ -44,16 +44,37 @@
 use decodrs_api::Logits;
 
 /// A live sequence, named by the scheduler.
+#[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SeqId(pub u32);
 
 /// A key/value cache page (`page_size` positions of every attention layer).
+#[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct PageId(pub u32);
 
+impl PageId {
+    /// Zero-copy view of a `&[PageId]` slice as raw `u32` page indices.
+    #[inline]
+    pub fn as_raw_slice(pages: &[PageId]) -> &[u32] {
+        // SAFETY: `PageId` is `#[repr(transparent)]` over `u32`.
+        unsafe { std::slice::from_raw_parts(pages.as_ptr() as *const u32, pages.len()) }
+    }
+}
+
 /// A recurrent-state slot.
+#[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SlotId(pub u32);
+
+impl SlotId {
+    /// Zero-copy view of a `&[SlotId]` slice as raw `u32` slot indices.
+    #[inline]
+    pub fn as_raw_slice(slots: &[SlotId]) -> &[u32] {
+        // SAFETY: `SlotId` is `#[repr(transparent)]` over `u32`.
+        unsafe { std::slice::from_raw_parts(slots.as_ptr() as *const u32, slots.len()) }
+    }
+}
 
 /// What a [`BatchForward`] can do and what its memory costs.
 #[derive(Clone, Debug, PartialEq)]

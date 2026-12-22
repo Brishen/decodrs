@@ -351,8 +351,9 @@ pub struct NvBackend {
     /// bench only (`set_fx_tune`): probes of the fixed-point linear
     pub(crate) fx_tune: batch::FxTune,
     pub(crate) fx_smem_set: u32,
-    /// state offsets of the rows of the last batched recurrent op (`rows_rec`)
-    pub(crate) rows_rel_host: [Vec<u64>; 2],
+    /// state offsets of the rows of the last batched recurrent op (`rows_rec`:
+    /// 0 = conv state, 1 = KV store_f16, 2 = GDN state)
+    pub(crate) rows_rel_host: [Vec<u64>; 3],
     pub(crate) gdn_rows_rec_smem_set: bool,
     pub(crate) attn_mma_pg_smem_set: bool,
     /// Prompt rows of `q3_attention` on the tensor cores (`q3_attn_pf`):
@@ -372,6 +373,11 @@ pub struct NvBackend {
     pub(crate) q3_dmf_calls: u64,
     pub(crate) q4g_p1_smem_set: bool,
     pub(crate) attn_mma_ck_smem_set: bool,
+    /// Per-context dynamic shared memory limit configured via `cuFuncSetAttribute`
+    /// (keyed by kernel name, never process-global raw `CUfunction` pointers).
+    pub(crate) smem_configured: HashMap<&'static str, u32>,
+    /// Whether `ink_attn_r1` preferred shared-memory carveout was set in this context.
+    pub(crate) ink_r1_carveout_set: bool,
     /// pinned staging ring of `upload_staged` (multi-device backend only)
     pub(crate) stage: stage::Stage,
 }
@@ -525,7 +531,7 @@ impl NvBackend {
                 rows_exact: false,
                 fx_tune: Default::default(),
                 fx_smem_set: 0,
-                rows_rel_host: [Vec::new(), Vec::new()],
+                rows_rel_host: [Vec::new(), Vec::new(), Vec::new()],
                 gdn_rows_rec_smem_set: false,
                 attn_mma_pg_smem_set: false,
                 q3_attn_pf: None,
@@ -538,6 +544,8 @@ impl NvBackend {
                 q3_dmf_calls: 0,
                 q4g_p1_smem_set: false,
                 attn_mma_ck_smem_set: false,
+                smem_configured: HashMap::new(),
+                ink_r1_carveout_set: false,
                 stage: Default::default(),
             })
         }
@@ -568,16 +576,26 @@ impl NvBackend {
     /// (another thread used this backend last, or this thread used another
     /// backend's context in between).
     pub(crate) fn enter(&mut self) -> Result<()> {
-        thread_local! {
-            /// the context this thread made current last
-            static CURRENT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-        }
         let me = std::thread::current().id();
         let ctx = self.ctx as usize;
-        if me != self.owner || CURRENT.with(|c| c.get()) != ctx {
+        if me != self.owner || CURRENT_CTX.with(|c| c.get()) != ctx {
             cu!(self, (self.cu.ctx_set_current)(self.ctx));
             self.owner = me;
-            CURRENT.with(|c| c.set(ctx));
+            CURRENT_CTX.with(|c| c.set(ctx));
+        }
+        Ok(())
+    }
+
+    /// Make the context current from a shared `&self` reference (for non-stream
+    /// queries like `mem_info`).
+    pub(crate) fn enter_ref(&self) -> Result<()> {
+        let ctx = self.ctx as usize;
+        if CURRENT_CTX.with(|c| c.get()) != ctx {
+            let r = unsafe { (self.cu.ctx_set_current)(self.ctx) };
+            if r != ffi::CUDA_SUCCESS {
+                return Err(Error::Device(format!("cuCtxSetCurrent: {}", self.cu.describe(r))));
+            }
+            CURRENT_CTX.with(|c| c.set(ctx));
         }
         Ok(())
     }
@@ -589,7 +607,10 @@ impl NvBackend {
     /// Device pointer of a view after checking `bytes` fit.
     pub(crate) fn ptr(&self, v: View, bytes: usize) -> Result<u64> {
         let d = self.dev(v.buf)?;
-        if v.off + bytes > d.size {
+        let end = v.off.checked_add(bytes).ok_or_else(|| {
+            Error::Shape(format!("{} bytes at offset {} overflow buffer bounds", bytes, v.off))
+        })?;
+        if end > d.size {
             return Err(Error::Shape(format!("{} bytes at offset {} exceed buffer of {} bytes", bytes, v.off, d.size)));
         }
         Ok(d.ptr + v.off as u64)
@@ -600,7 +621,8 @@ impl NvBackend {
         if v.off % 4 != 0 {
             return Err(Error::Shape(format!("f32 view at unaligned byte offset {}", v.off)));
         }
-        self.ptr(v, n * 4)
+        let bytes = n.checked_mul(4).ok_or_else(|| Error::Shape(format!("f32 view length {} overflows usize", n)))?;
+        self.ptr(v, bytes)
     }
 
     pub(crate) fn alloc_raw(&mut self, bytes: usize, zero: bool) -> Result<Buf> {
@@ -695,6 +717,9 @@ impl NvBackend {
             if self.dev(b)?.size >= bytes {
                 return Ok(b);
             }
+            // Remove handle before freeing so a subsequent alloc_raw failure
+            // cannot leave a dangling scratch slot that aliases a future user buffer.
+            self.scratch.remove(name);
             // queued kernels may still use the old one
             cu!(self, (self.cu.ctx_synchronize)());
             let d = self.bufs[b.0 as usize].take().unwrap();
@@ -729,6 +754,20 @@ impl NvBackend {
         Ok(())
     }
 
+    /// Opt `name` in to at least `bytes` of dynamic shared memory once per context,
+    /// avoiding repeated `cuFuncSetAttribute` stream stalls and raw-pointer reuse bugs.
+    pub(crate) fn ensure_max_smem(&mut self, name: &'static str, bytes: u32) -> Result<()> {
+        if bytes <= 48 * 1024 {
+            return Ok(());
+        }
+        if self.smem_configured.get(name).copied().unwrap_or(0) >= bytes {
+            return Ok(());
+        }
+        self.set_max_smem(name, bytes)?;
+        self.smem_configured.insert(name, bytes);
+        Ok(())
+    }
+
     /// Queue one kernel launch on the default stream (asynchronous).
     pub(crate) fn launch(&mut self, name: &'static str, grid: (u32, u32), block: u32, smem: u32, args: &[Arg]) -> Result<()> {
         if grid.0 == 0 || grid.1 == 0 {
@@ -738,6 +777,7 @@ impl NvBackend {
             self.launches += 1;
             return Ok(());
         }
+        self.enter()?;
         let f = self.func(name)?;
         // storage for the argument values; cuLaunchKernel wants void*[] to them
         let mut store = [0u64; 48];
@@ -768,16 +808,27 @@ impl NvBackend {
     }
 }
 
+thread_local! {
+    /// The CUDA context this thread made current last (`0` = none / invalidated).
+    static CURRENT_CTX: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Drop for NvBackend {
     fn drop(&mut self) {
         // launches still recorded go out before the context goes
-        if self.replay.is_some() {
+        let cached_graphs = if self.replay.is_some() {
             let _ = self.enter();
             let _ = self.flush_deferred();
-        }
+            self.replay.take().map(|mut r| r.take_graphs()).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         unsafe {
             (self.cu.ctx_set_current)(self.ctx);
             (self.cu.ctx_synchronize)();
+            for g in cached_graphs {
+                g.destroy_raw(&self.cu);
+            }
             for b in self.bufs.iter().flatten().filter(|b| b.pool.is_none()) {
                 (self.cu.mem_free)(b.ptr);
             }
@@ -798,5 +849,8 @@ impl Drop for NvBackend {
             }
             (self.cu.ctx_destroy)(self.ctx);
         }
+        // ctx_set_current + ctx_destroy leaves this thread with no current context;
+        // clear the thread-local cache so other live NvBackends re-bind cleanly.
+        CURRENT_CTX.with(|c| c.set(0));
     }
 }

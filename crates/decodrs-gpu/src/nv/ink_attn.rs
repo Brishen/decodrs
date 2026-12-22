@@ -190,15 +190,13 @@ impl NvBackend {
         )
     }
 
-    /// Set `ink_attn_r1`'s carveout once per function handle (context).
+    /// Set `ink_attn_r1`'s carveout once per context.
     fn ink_r1_carveout(&mut self) -> Result<()> {
-        static DONE: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
-        let f = self.func("ink_attn_r1")?;
-        let mut done = DONE.lock().unwrap();
-        if !done.contains(&(f as usize)) {
+        if !self.ink_r1_carveout_set {
+            let f = self.func("ink_attn_r1")?;
             let pct = std::env::var("DECODRS_INK_CARVEOUT").ok().and_then(|v| v.parse().ok()).unwrap_or(INK_R1_CARVEOUT);
             cu!(self, (self.cu.func_set_attribute)(f, CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, pct));
-            done.push(f as usize);
+            self.ink_r1_carveout_set = true;
         }
         Ok(())
     }

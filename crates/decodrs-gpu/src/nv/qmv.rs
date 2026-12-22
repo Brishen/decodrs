@@ -11,23 +11,31 @@ use crate::{Error, QMat, Result};
 /// Maximum tiles supported by the self-resetting split-K counter buffer.
 pub(crate) const QMV_SPLIT_COUNTERS: usize = 1024;
 
+fn qmv_sk_override() -> Option<usize> {
+    static V: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("DECODRS_QMV_SK").ok().and_then(|v| v.parse::<usize>().ok()))
+}
+
+pub(crate) fn qmv_r1_enabled() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| !std::env::var("DECODRS_QMV_R1").is_ok_and(|v| v == "0"))
+}
+
 /// Choose the K-split factor `ks` for a skinny dense single-chunk call.
 pub(crate) fn mv_split_k(tiles: usize, ng: usize, nr: usize, sm_count: usize) -> usize {
     if tiles == 0 || tiles > QMV_SPLIT_COUNTERS || nr == 0 || nr > MV_CHUNK || ng < 8 {
         return 1;
     }
-    if let Ok(v) = std::env::var("DECODRS_QMV_SK") {
-        if let Ok(forced) = v.parse::<usize>() {
-            if forced <= 1 {
-                return 1;
-            }
-            let want = forced.min(ng / 2).min(16);
-            if want <= 1 {
-                return 1;
-            }
-            let gpk = ng.div_ceil(want);
-            return ng.div_ceil(gpk);
+    if let Some(forced) = qmv_sk_override() {
+        if forced <= 1 {
+            return 1;
         }
+        let want = forced.min(ng / 2).min(16);
+        if want <= 1 {
+            return 1;
+        }
+        let gpk = ng.div_ceil(want);
+        return ng.div_ceil(gpk);
     }
     // Only split genuinely SM-starved dense shapes (<= 24 tiles, ng >= 16).
     if tiles > 24 || ng < 16 {
@@ -142,7 +150,7 @@ impl NvBackend {
             }
         }
         let r1_on = pairs.rows == 1
-            && !std::env::var("DECODRS_QMV_R1").is_ok_and(|v| v == "0")
+            && qmv_r1_enabled()
             && (w.fmt.image() == QFmt::Nvfp4 || pairs.ids != 0 || sh.tiles >= 160);
         let name = if r1_on {
             mv_r1_kernel(w.fmt, var).or_else(|| kernel(w.fmt, var))

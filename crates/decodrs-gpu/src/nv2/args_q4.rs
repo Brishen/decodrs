@@ -37,7 +37,10 @@ impl Nv2Backend {
 
     /// The whole pool from `v` on, read and written on `d`.
     fn q4_pool(&mut self, d: usize, v: View, write: bool) -> Result<View> {
-        let bytes = self.size_of(v.buf)? - v.off;
+        let size = self.size_of(v.buf)?;
+        let bytes = size.checked_sub(v.off).ok_or_else(|| {
+            crate::Error::Shape(format!("pool offset {} exceeds buffer of {} bytes", v.off, size))
+        })?;
         if write {
             self.rw(d, v, bytes)
         } else {

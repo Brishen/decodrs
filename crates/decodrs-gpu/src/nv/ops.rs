@@ -102,6 +102,7 @@ impl Backend for NvBackend {
     }
 
     fn mem_info(&self) -> Result<(usize, usize)> {
+        self.enter_ref()?;
         let (mut free, mut total) = (0usize, 0usize);
         // (not stream-ordered: no flush of the recorded pass, see nv/replay.rs)
         let r = unsafe { (self.cu.mem_get_info)(&mut free, &mut total) };

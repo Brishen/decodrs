@@ -47,11 +47,12 @@ impl DmChunk {
 
 /// The process-wide default chunk: 512 keys unless `DECODRS_Q3_DM_CHUNK=256|128`.
 fn chunk_default() -> DmChunk {
-    match std::env::var("DECODRS_Q3_DM_CHUNK").as_deref() {
+    static V: std::sync::OnceLock<DmChunk> = std::sync::OnceLock::new();
+    *V.get_or_init(|| match std::env::var("DECODRS_Q3_DM_CHUNK").as_deref() {
         Ok("256") => DmChunk::K256,
         Ok("128") => DmChunk::K128,
         _ => DmChunk::K512,
-    }
+    })
 }
 
 /// CTAs up to which every chunk gets a CTA of its own (span 1: the shortest
@@ -60,14 +61,16 @@ fn chunk_default() -> DmChunk {
 /// 64 rows at ~300 positions (1,024 CTAs) took 6.56 ms per pass with a CTA
 /// per chunk and 6.78 ms spanning, 256 rows (4,096 CTAs) 20.4 against 19.7.
 fn span1_max(sms: usize) -> usize {
-    std::env::var("DECODRS_Q3_DM_SPAN1").ok().and_then(|v| v.parse().ok()).unwrap_or(16 * sms)
+    static V: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    V.get_or_init(|| std::env::var("DECODRS_Q3_DM_SPAN1").ok().and_then(|v| v.parse().ok())).unwrap_or(16 * sms)
 }
 /// Decode rows per CTA on shared chunks (16 query vectors: one mma tile).
 const DM_GROUP: usize = 8;
 
 /// The process-wide default: the tensor-core kernel unless `DECODRS_Q3_ATTN_DEC=old`.
 fn dm_default() -> bool {
-    !std::env::var("DECODRS_Q3_ATTN_DEC").is_ok_and(|v| v == "old")
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| !std::env::var("DECODRS_Q3_ATTN_DEC").is_ok_and(|v| v == "old"))
 }
 
 /// Calls of at most this many decode rows may take the few-row variant
@@ -78,7 +81,8 @@ const FEW_SMEM: u32 = 2 * 33280 + 512 * 8;
 
 /// The process-wide default of the few-row variant: on unless `DECODRS_Q3_ATTN_FEW=0`.
 fn few_default() -> bool {
-    !std::env::var("DECODRS_Q3_ATTN_FEW").is_ok_and(|v| v == "0")
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| !std::env::var("DECODRS_Q3_ATTN_FEW").is_ok_and(|v| v == "0"))
 }
 
 /// By default the variant serves only launches of

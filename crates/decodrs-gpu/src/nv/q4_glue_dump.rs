@@ -13,16 +13,20 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 static CALLS: AtomicUsize = AtomicUsize::new(0);
 
-fn dir() -> Option<(String, usize)> {
-    let d = std::env::var("DECODRS_Q4G_DUMP").ok()?;
-    let rows = std::env::var("DECODRS_Q4G_DUMP_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(64);
-    Some((d, rows))
+fn dir() -> Option<&'static (String, usize)> {
+    static CFG: std::sync::OnceLock<Option<(String, usize)>> = std::sync::OnceLock::new();
+    CFG.get_or_init(|| {
+        let d = std::env::var("DECODRS_Q4G_DUMP").ok()?;
+        let rows = std::env::var("DECODRS_Q4G_DUMP_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(64);
+        Some((d, rows))
+    })
+    .as_ref()
 }
 
 impl NvBackend {
     /// Whether this call is dumped, and its index.
     pub(super) fn q4_dump_slot(&self, r: usize) -> Option<usize> {
-        let (_, min_rows) = dir()?;
+        let &(_, min_rows) = dir()?;
         if r < min_rows {
             return None;
         }

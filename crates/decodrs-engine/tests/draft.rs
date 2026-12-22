@@ -259,9 +259,9 @@ fn greedy_drafted_equals_plain() {
                     assert_eq!(d.stats.draft_accepted, 0);
                 }
                 if accuracy == 100 && max_tokens == 40 {
-                    // every draft is right: two tokens per pass
-                    assert_eq!(d.stats.draft_accepted, d.stats.draft_tokens - (max_tokens % 2 == 0) as usize, "all drafts but an unneeded last one are accepted");
-                    assert!(d.counts.eval_drafts <= max_tokens / 2 + 1);
+                    // every draft is right: two tokens per pass, with no wasted draft on the final token
+                    assert_eq!(d.stats.draft_accepted, d.stats.draft_tokens, "every draft is accepted with no wasted final draft");
+                    assert!(d.counts.eval_drafts <= max_tokens / 2);
                 }
             }
         }

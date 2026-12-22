@@ -21,7 +21,13 @@ pub const Q4_CHUNK: usize = 128;
 /// Records per CTA: `DECODRS_Q4_SPAN`, else 1 (measured: the time of a CTA
 /// grows with its records at every tested row count).
 fn span() -> usize {
-    std::env::var("DECODRS_Q4_SPAN").ok().and_then(|v| v.parse().ok()).unwrap_or(1)
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("DECODRS_Q4_SPAN").ok().and_then(|v| v.parse().ok()).unwrap_or(1))
+}
+
+fn heads_override() -> Option<usize> {
+    static V: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("DECODRS_Q4_HEADS").ok().and_then(|v| v.parse::<usize>().ok()))
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AttnTcMode {
@@ -84,7 +90,7 @@ impl NvBackend {
             Some(s) => (self.ptr(s, nr * a.n_top * 4)?, a.ratio, a.n_top),
             None => (0, 0, 0),
         };
-        let want = std::env::var("DECODRS_Q4_HEADS").ok().and_then(|v| v.parse::<usize>().ok());
+        let want = heads_override();
         let tc_want = match attn_tc_mode() {
             AttnTcMode::Off => false,
             AttnTcMode::Always => true,

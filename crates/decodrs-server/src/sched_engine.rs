@@ -188,22 +188,37 @@ pub struct Router {
 }
 
 fn lcp(c: &Card, prompt: &[u32]) -> usize {
-    c.recent.lock().unwrap().iter().map(|p| p.iter().zip(prompt).take_while(|(a, b)| a == b).count()).max().unwrap_or(0)
+    c.recent.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|p| p.iter().zip(prompt).take_while(|(a, b)| a == b).count()).max().unwrap_or(0)
 }
 
 fn remember(c: &Card, prompt: &[u32]) {
-    let mut r = c.recent.lock().unwrap();
+    let mut r = c.recent.lock().unwrap_or_else(|e| e.into_inner());
     if r.len() == RECENT {
         r.remove(0);
     }
     r.push(prompt.to_vec());
 }
 
+struct BusyGuard<'a>(&'a AtomicUsize);
+
+impl<'a> BusyGuard<'a> {
+    fn acquire(counter: &'a AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(counter)
+    }
+}
+
+impl Drop for BusyGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 impl Router {
     fn pick(&self, prompt: &[u32]) -> usize {
         let key = |i: usize| {
             let c = &self.cards[i];
-            let (shared, busy) = (lcp(c, prompt), c.busy.load(Ordering::Relaxed));
+            let (shared, busy) = (lcp(c, prompt), c.busy.load(Ordering::Acquire));
             match self.route {
                 // coarse: a few hundred tokens of prefix do not outweigh a free card
                 Route::Affinity => (usize::MAX - shared / 1024, busy, i),
@@ -217,16 +232,19 @@ impl Router {
     fn mirror(&self, on: usize, prompt: &[u32], params: &GenParams) {
         for i in 0..self.cards.len() {
             let c = &self.cards[i];
-            if i == on || c.busy.load(Ordering::Relaxed) != 0 || prompt.len() < lcp(c, prompt) + MIRROR_MIN {
+            if i == on || prompt.len() < lcp(c, prompt) + MIRROR_MIN {
                 continue;
             }
-            c.busy.fetch_add(1, Ordering::Relaxed);
+            if c.busy.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_err() {
+                continue;
+            }
             remember(c, prompt);
             let (cards, prompt) = (self.cards.clone(), prompt.to_vec());
             let params = GenParams { max_tokens: 1, cache_prompt: true, ..params.clone() };
             std::thread::spawn(move || {
+                let _guard = BusyGuard(&cards[i].busy);
+                // compare_exchange already incremented busy from 0 -> 1; compensate for BusyGuard::acquire
                 let _ = cards[i].engine.generate(&prompt, &params, &mut |_| true);
-                cards[i].busy.fetch_sub(1, Ordering::Relaxed);
             });
         }
     }
@@ -264,10 +282,8 @@ impl Engine for Router {
         if self.mirror && params.cache_prompt {
             self.mirror(i, prompt, params);
         }
-        c.busy.fetch_add(1, Ordering::Relaxed);
+        let _guard = BusyGuard::acquire(&c.busy);
         remember(c, prompt);
-        let out = c.engine.generate(prompt, params, on_token);
-        c.busy.fetch_sub(1, Ordering::Relaxed);
-        out
+        c.engine.generate(prompt, params, on_token)
     }
 }

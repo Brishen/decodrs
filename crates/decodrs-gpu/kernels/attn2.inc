@@ -157,30 +157,23 @@
     shl.b32 %r, %me, 2;
     add.u32 %r, %r, %base;
     mov.u64 %kb, %a;
-#if PAGED
     // Head dims below 256: step A reads a slot's query at dims past hd too
     // (times a zero key element). Stale shared memory there may hold inf or
-    // NaN, and 0 * NaN is NaN: store zeros. (The unpaged kernel has the
-    // same exposure for hd < 256 and is left as it is.)
+    // NaN, and 0 * NaN is NaN: store zeros in both paged and unpaged kernels.
     mov.f32 %s, 0f00000000;
-#endif
 #rep gi 0 GMAX
     setp.le.u32 %p, %G, $(gi);
     @%p bra L_q_done;
     @%own ld.global.f32 %f, [%kb];
     @%own st.shared.f32 [%r + $(gi * 1024)], %f;
-#if PAGED
     @!%own st.shared.f32 [%r + $(gi * 1024)], %s;
-#endif
     @!%two bra L_q1_$(gi);
     // token 1's slot gi sits G slots further
     add.u64 %vb, %kb, %tstride;
     @%own ld.global.f32 %ft, [%vb];
     mad.lo.u32 %t, %G, 1024, %r;
     @%own st.shared.f32 [%t + $(gi * 1024)], %ft;
-#if PAGED
     @!%own st.shared.f32 [%t + $(gi * 1024)], %s;
-#endif
 L_q1_$(gi):
     add.u64 %kb, %kb, %off;
 #endrep

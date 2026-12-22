@@ -117,7 +117,7 @@ impl NvBackend {
         // (NVFP4: + the 256-entry ue4m3 table)
         let smem = 2 * (2 * w.fmt.cell_bytes() + tn * 144) + 256.max(8 * tn) + if w.fmt.image() == crate::qmat::QFmt::Nvfp4 { 1024 } else { 0 } + table_bytes(w.fmt);
         if smem > 48 * 1024 {
-            self.set_max_smem(name, 96 * 1024)?;
+            self.ensure_max_smem(name, 96 * 1024)?;
         }
         self.launch(
             name,

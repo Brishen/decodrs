@@ -364,6 +364,13 @@ impl Scheduler {
     /// Run one iteration (see the module docs). Does nothing when idle.
     pub fn step(&mut self, fwd: &mut dyn BatchForward) -> StepReport {
         let r = self.step_inner(fwd);
+        let rep = match r {
+            Ok(rep) => rep,
+            Err(e) => {
+                self.device_failed(fwd, &e);
+                StepReport::default()
+            }
+        };
         self.sync(fwd);
         if self.cfg.check_invariants || cfg!(debug_assertions) {
             if let Err(e) = self.check() {
@@ -374,13 +381,7 @@ impl Scheduler {
             eprintln!("sched: {} checkpoint(s) skipped since the last idle moment: no room could be made ({} in all)", self.skipped_unreported, self.stats.checkpoints_skipped);
             self.skipped_unreported = 0;
         }
-        match r {
-            Ok(rep) => rep,
-            Err(e) => {
-                self.device_failed(fwd, &e);
-                StepReport::default()
-            }
-        }
+        rep
     }
 
     fn step_inner(&mut self, fwd: &mut dyn BatchForward) -> Result<StepReport, String> {
@@ -729,6 +730,23 @@ impl Scheduler {
                 (pt, copy, None)
             }
         };
+        // Open the sequence on the backend before committing `r.live = Some(...)`,
+        // so a device error here never leaves an unopened sequence in `r.live`
+        // for `device_failed` to call `seq_close` on.
+        let open_res = (|| -> Result<(), String> {
+            if let Some(c) = copy {
+                fwd.copy_page(c.src, c.dst, c.n)?;
+            }
+            fwd.seq_open(seq, slot, from, depth)
+        })();
+        if let Err(e) = open_res {
+            let mut pages = pages;
+            self.alloc.release_table(&mut pages);
+            if let Some(s) = slot {
+                self.alloc.free_slot(s);
+            }
+            return Err(e);
+        }
         let r = self.reqs.get_mut(&id).expect("queued");
         let prompt = r.prompt.clone();
         let mut plan = if r.params.cache_prompt { placement(&prompt, depth, self.cfg.snapshot_interval, self.cfg.tail_window, &self.cfg.boundary) } else { Vec::new() };
@@ -773,10 +791,7 @@ impl Scheduler {
             self.tree.touch_path(&prompt, tick);
         }
         self.stats.peak_live = self.stats.peak_live.max(self.n_live());
-        if let Some(c) = copy {
-            fwd.copy_page(c.src, c.dst, c.n)?;
-        }
-        fwd.seq_open(seq, slot, from, depth)
+        Ok(())
     }
 
     // --------------------------------------------------------- the pass
@@ -793,7 +808,9 @@ impl Scheduler {
                         let until = l.plan.first().map_or(remaining, |&(p, _)| p - pos);
                         SeqPhase::Prefill { remaining, until_ckpt: until }
                     }
-                    Phase::Decode(_) => SeqPhase::Decode { can_draft: r.params.draft && self.caps.draft && pos + 2 <= self.caps.n_ctx },
+                    Phase::Decode(_) => SeqPhase::Decode {
+                        can_draft: r.params.draft && self.caps.draft && pos + 2 <= self.caps.n_ctx && r.n_gen + 1 < r.params.max_tokens,
+                    },
                     Phase::Queued => unreachable!("live requests are not queued"),
                 };
                 Some(SeqState { req: r.id, phase })
@@ -824,7 +841,10 @@ impl Scheduler {
     /// to be preempted (the plan is stale then).
     fn grow_for(&mut self, fwd: &mut dyn BatchForward, plan: &mut [RowPlan]) -> bool {
         let ps = self.caps.page_size;
-        for row in plan.iter_mut() {
+        // Phase 1: secure mandatory non-draft pages for all entries first so an
+        // optional speculative draft on an earlier entry can never trigger preemption
+        // of a live sequence.
+        for row in plan.iter() {
             let pos = self.reqs[&row.req].live.as_ref().expect("live").tokens.len();
             let end = pos + row.n;
             let fits = self.can_grow(row.req, end) || {
@@ -847,7 +867,12 @@ impl Scheduler {
             }
             let ok = self.grow_pages(fwd, row.req, end);
             debug_assert!(ok);
+        }
+        // Phase 2: allocate optional draft pages strictly from remaining free capacity.
+        for row in plan.iter_mut() {
             if row.draft {
+                let pos = self.reqs[&row.req].live.as_ref().expect("live").tokens.len();
+                let end = pos + row.n;
                 // a draft never evicts or preempts: only free memory
                 if self.can_grow(row.req, end + 1) {
                     self.grow_pages(fwd, row.req, end + 1);
@@ -923,49 +948,68 @@ impl Scheduler {
             self.stats.rows_hist.resize(rows + 1, 0);
         }
         self.stats.rows_hist[rows] += 1;
-        for ((row, (_, _, toks)), out) in plan.iter().zip(inputs).zip(outs) {
-            let id = row.req;
-            match row.kind {
-                RowKind::Prefill => {
-                    self.stats.prefill_rows += toks.len();
-                    let r = self.reqs.get_mut(&id).expect("live");
-                    r.prompt_eval += toks.len();
-                    let l = r.live.as_mut().expect("live");
-                    l.tokens.extend_from_slice(&toks);
-                    let pos = l.tokens.len();
-                    let mut take = None;
-                    while let Some(&(p, k)) = l.plan.first() {
-                        if p > pos {
-                            break;
-                        }
-                        l.plan.remove(0);
-                        if p == pos {
-                            take = Some(k);
-                        }
-                    }
-                    let done = pos == r.prompt.len();
-                    if let Some(k) = take {
-                        self.checkpoint(fwd, id, k)?;
-                    }
-                    if done {
-                        let now = self.now();
+        // Track sequences whose eval_batch output carries an unresolved pending draft
+        // so early errors resolve them before `device_failed` calls `seq_close`.
+        let mut pending_drafts: Vec<SeqId> = inputs
+            .iter()
+            .zip(outs.iter())
+            .filter_map(|((seq, _, _), out)| out.draft.as_ref().map(|_| *seq))
+            .collect();
+        let res = (|| -> Result<(), String> {
+            for ((row, (seq, _, toks)), out) in plan.iter().zip(inputs).zip(outs) {
+                let id = row.req;
+                match row.kind {
+                    RowKind::Prefill => {
+                        self.stats.prefill_rows += toks.len();
                         let r = self.reqs.get_mut(&id).expect("live");
-                        r.t_prefill.get_or_insert(now);
-                        let logits = out.logits.ok_or("eval_batch returned no logits for a prompt end")?;
-                        self.sample(fwd, id, logits, None)?;
+                        r.prompt_eval += toks.len();
+                        let l = r.live.as_mut().expect("live");
+                        l.tokens.extend_from_slice(&toks);
+                        let pos = l.tokens.len();
+                        let mut take = None;
+                        while let Some(&(p, k)) = l.plan.first() {
+                            if p > pos {
+                                break;
+                            }
+                            l.plan.remove(0);
+                            if p == pos {
+                                take = Some(k);
+                            }
+                        }
+                        let done = pos == r.prompt.len();
+                        if let Some(k) = take {
+                            self.checkpoint(fwd, id, k)?;
+                        }
+                        if done {
+                            let now = self.now();
+                            let r = self.reqs.get_mut(&id).expect("live");
+                            r.t_prefill.get_or_insert(now);
+                            let logits = out.logits.ok_or("eval_batch returned no logits for a prompt end")?;
+                            self.sample(fwd, id, logits, None)?;
+                        }
                     }
-                }
-                RowKind::Decode => {
-                    self.stats.decode_rows += 1;
-                    let r = self.reqs.get_mut(&id).expect("live");
-                    r.live.as_mut().expect("live").tokens.extend_from_slice(&toks);
-                    if out.draft.is_some() {
-                        self.stats.draft_rows += 1;
+                    RowKind::Decode => {
+                        self.stats.decode_rows += 1;
+                        let r = self.reqs.get_mut(&id).expect("live");
+                        r.live.as_mut().expect("live").tokens.extend_from_slice(&toks);
+                        if out.draft.is_some() {
+                            self.stats.draft_rows += 1;
+                        }
+                        let logits = out.logits.ok_or("eval_batch returned no logits for a decode row")?;
+                        if out.draft.is_some() {
+                            pending_drafts.retain(|&s| s != seq);
+                        }
+                        self.sample(fwd, id, logits, out.draft)?;
                     }
-                    let logits = out.logits.ok_or("eval_batch returned no logits for a decode row")?;
-                    self.sample(fwd, id, logits, out.draft)?;
                 }
             }
+            Ok(())
+        })();
+        if let Err(e) = res {
+            for seq in pending_drafts {
+                fwd.draft_resolve(seq, false);
+            }
+            return Err(e);
         }
         Ok(StepReport { entries: plan, rows })
     }
@@ -1089,10 +1133,13 @@ impl Scheduler {
                 self.alloc.truncate(&mut l.pages, pos);
                 let now = self.tick();
                 let ck = Ckpt { slot: l.slot, pages: l.pages, kind: CkptKind::Finish, req: id, last_used: now };
-                if let Err(mut c) = self.tree.insert(&l.tokens, ck) {
-                    self.alloc.release_table(&mut c.pages);
-                    if let Some(s) = c.slot {
-                        self.alloc.free_slot(s);
+                match self.tree.insert(&l.tokens, ck) {
+                    Ok(_) => self.stats.checkpoints_made += 1,
+                    Err(mut c) => {
+                        self.alloc.release_table(&mut c.pages);
+                        if let Some(s) = c.slot {
+                            self.alloc.free_slot(s);
+                        }
                     }
                 }
                 self.stats.peak_checkpoints = self.stats.peak_checkpoints.max(self.tree.len());

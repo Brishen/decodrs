@@ -297,13 +297,18 @@ impl Allocator {
     /// Bytes that releasing all of `tables` and `slots` would free (pages
     /// shared with anything else stay).
     pub fn reclaimable(&self, tables: &[&PageTable], slots: usize) -> u64 {
-        let mut count: std::collections::HashMap<PageId, u32> = std::collections::HashMap::new();
+        let mut count = vec![0u32; self.refs.len()];
+        let mut pages = 0usize;
         for t in tables {
             for &p in &t.pages {
-                *count.entry(p).or_default() += 1;
+                let idx = p.0 as usize;
+                let c = &mut count[idx];
+                *c += 1;
+                if *c == self.refs[idx] {
+                    pages += 1;
+                }
             }
         }
-        let pages = count.iter().filter(|(p, c)| self.refs(**p) == **c).count();
         pages as u64 * self.page_bytes + slots as u64 * self.state_bytes
     }
 

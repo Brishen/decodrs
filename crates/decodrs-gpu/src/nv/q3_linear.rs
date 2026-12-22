@@ -66,12 +66,19 @@ impl GemmTile {
 pub const FUSE_MAX_ROWS: usize = 0;
 
 /// Use the fused input path for `m` rows of `k` columns on tile `t`?
+#[allow(clippy::absurd_extreme_comparisons)]
 fn fused(t: &GemmTile, m: usize, k: usize) -> bool {
+    static MODE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     let can = t.fuse && k <= 3072;
-    match std::env::var("DECODRS_Q3_FUSE").as_deref() {
-        Ok("0") => false,
-        Ok("1") => can,
-        _ => can && m <= FUSE_MAX_ROWS,
+    let ov = *MODE.get_or_init(|| match std::env::var("DECODRS_Q3_FUSE").as_deref() {
+        Ok("0") => Some(false),
+        Ok("1") => Some(true),
+        _ => None,
+    });
+    match ov {
+        Some(false) => false,
+        Some(true) => can,
+        None => can && FUSE_MAX_ROWS > 0 && m <= FUSE_MAX_ROWS,
     }
 }
 
@@ -105,7 +112,8 @@ fn tile(v: &str) -> usize {
 /// * the rest (`qkv`, `gate_up`): `n` to 32 rows, then `m` (`n` for GLU to
 ///   64 rows, `w` for GLU to 128 rows).
 pub(crate) fn choose(m: usize, n: usize, k: usize, glu: bool, _sms: usize) -> usize {
-    if let Ok(v) = std::env::var("DECODRS_Q3_GEMM") {
+    static FORCED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    if let Some(v) = FORCED.get_or_init(|| std::env::var("DECODRS_Q3_GEMM").ok()).as_deref() {
         if let Some(i) = TILES.iter().position(|t| t.v == v && t.serves(k, glu)) {
             return i;
         }
@@ -149,13 +157,10 @@ pub(crate) fn choose(m: usize, n: usize, k: usize, glu: bool, _sms: usize) -> us
 /// `bench -- q3`), the split m tile was 0-15% slower than the unsplit one
 /// for attn_out and down at 128-1024 rows (and the l / n tiles slower still).
 pub(crate) fn split(t: &GemmTile, m: usize, n: usize, k: usize, glu: bool) -> usize {
+    static FORCE_SPLIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let s = k / 1024;
     let can = t.wk == 1 && !glu && k % 1024 == 0 && (2..=3).contains(&s);
-    let on = match std::env::var("DECODRS_Q3_SPLIT").as_deref() {
-        Ok("0") => false,
-        Ok("1") => can,
-        _ => false,
-    };
+    let on = can && *FORCE_SPLIT.get_or_init(|| std::env::var("DECODRS_Q3_SPLIT").as_deref() == Ok("1"));
     let _ = (m, n);
     if on {
         s
@@ -274,18 +279,8 @@ impl NvBackend {
         Ok(())
     }
 
-    /// Opt `name` in to `bytes` of dynamic shared memory once per function handle.
+    /// Opt `name` in to `bytes` of dynamic shared memory once per context.
     fn q3_gemm_smem(&mut self, name: &'static str, bytes: u32) -> Result<()> {
-        static DONE: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
-        if bytes <= 48 * 1024 {
-            return Ok(());
-        }
-        let f = self.func(name)? as usize;
-        let mut done = DONE.lock().unwrap();
-        if !done.contains(&f) {
-            self.set_max_smem(name, bytes)?;
-            done.push(f);
-        }
-        Ok(())
+        self.ensure_max_smem(name, bytes)
     }
 }

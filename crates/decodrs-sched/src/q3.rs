@@ -13,13 +13,11 @@ use crate::forward::{BatchCaps, BatchForward, PageId, RowKind, SeqId, SeqOut, Se
 
 pub struct Q3Batch<B: Qwen3Ops + Send> {
     b: Qwen3Batch<B>,
-    /// Page ids of the current pass (reused: no per-pass allocation per entry).
-    pages: Vec<u32>,
 }
 
 impl<B: Qwen3Ops + Send> Q3Batch<B> {
     pub fn new(b: Qwen3Batch<B>) -> Self {
-        Q3Batch { b, pages: Vec::new() }
+        Q3Batch { b }
     }
     pub fn inner(&self) -> &Qwen3Batch<B> {
         &self.b
@@ -67,21 +65,16 @@ impl<B: Qwen3Ops + Send> BatchForward for Q3Batch<B> {
         if rows.iter().any(|r| r.draft) {
             return Err("qwen3: no drafting (BatchCaps::draft is false)".into());
         }
-        self.pages.clear();
-        let mut at = Vec::with_capacity(rows.len());
-        for r in rows {
-            at.push(self.pages.len());
-            self.pages.extend(r.pages.iter().map(|p| p.0));
-        }
-        let pages = &self.pages;
-        let entries: Vec<Q3Entry> = rows.iter().zip(&at).map(|(r, &a)| Q3Entry { seq: r.seq.0, pos: r.pos, tokens: r.tokens, pages: &pages[a..a + r.pages.len()], logits: r.logits, decode: r.kind == RowKind::Decode }).collect();
+        let entries: Vec<Q3Entry> = rows
+            .iter()
+            .map(|r| Q3Entry { seq: r.seq.0, pos: r.pos, tokens: r.tokens, pages: PageId::as_raw_slice(r.pages), logits: r.logits, decode: r.kind == RowKind::Decode })
+            .collect();
         Ok(self.b.eval(&entries)?.into_iter().map(|logits| SeqOut { logits, draft: None }).collect())
     }
 
     fn draft_resolve(&mut self, _seq: SeqId, _accepted: bool) {}
 
     fn release(&mut self, pages: &[PageId], _slots: &[SlotId]) {
-        let p: Vec<u32> = pages.iter().map(|x| x.0).collect();
-        self.b.release(&p);
+        self.b.release(PageId::as_raw_slice(pages));
     }
 }

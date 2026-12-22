@@ -85,11 +85,9 @@ impl<B: Backend + Send> BatchForward for GpuBatch<B> {
         if rows.iter().any(|r| r.draft) {
             return Err("this model does not draft (BatchCaps::draft is false)".into());
         }
-        let pages: Vec<Vec<u32>> = rows.iter().map(|r| r.pages.iter().map(|p| p.0).collect()).collect();
         let entries: Vec<BatchEntry> = rows
             .iter()
-            .zip(&pages)
-            .map(|(r, p)| BatchEntry { seq: r.seq.0, pos: r.pos, tokens: r.tokens, pages: p, decode: r.kind == RowKind::Decode && r.tokens.len() == 1, logits: r.logits })
+            .map(|r| BatchEntry { seq: r.seq.0, pos: r.pos, tokens: r.tokens, pages: PageId::as_raw_slice(r.pages), decode: r.kind == RowKind::Decode && r.tokens.len() == 1, logits: r.logits })
             .collect();
         let (m, b) = self.parts();
         Ok(m.batch_eval(b, &entries)?.into_iter().map(|logits| SeqOut { logits, draft: None }).collect())
@@ -98,8 +96,7 @@ impl<B: Backend + Send> BatchForward for GpuBatch<B> {
     fn draft_resolve(&mut self, _seq: SeqId, _accepted: bool) {}
 
     fn release(&mut self, pages: &[PageId], slots: &[SlotId]) {
-        let (pages, slots): (Vec<u32>, Vec<u32>) = (pages.iter().map(|p| p.0).collect(), slots.iter().map(|s| s.0).collect());
         let (m, b) = self.parts();
-        m.batch_release(b, &pages, &slots);
+        m.batch_release(b, PageId::as_raw_slice(pages), SlotId::as_raw_slice(slots));
     }
 }

@@ -18,6 +18,7 @@ pub mod log;
 pub mod metrics;
 pub mod mock;
 pub mod swap;
+pub mod tls;
 
 mod chat;
 mod completions;

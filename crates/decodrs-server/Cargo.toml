@@ -23,11 +23,16 @@ bytes = "1"
 clap = { version = "4", features = ["derive", "env"] }
 serde_yaml_ng = "0.10"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
-hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "http2", "server-auto", "server-graceful", "service", "tokio"] }
+rustls = { version = "0.23", default-features = false, features = ["logging", "std", "tls12", "ring"] }
+rustls-pki-types = { version = "1", features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "signal", "process"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "tls12", "ring"] }
 
 [dev-dependencies]
 http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1", "http2"] }
+rcgen = "0.14"
 tower = { version = "0.5", features = ["util"] }

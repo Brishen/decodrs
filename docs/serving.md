@@ -23,8 +23,11 @@ Every option is a command-line flag and a config-file key of the same name (sect
 
 | Option | Default | Meaning |
 |---|---|---|
-| `--host` | `127.0.0.1` | Address to listen on. `0.0.0.0` serves the network; without `--api-key` a warning is printed. |
+| `--host` | `127.0.0.1` | Address to listen on. `0.0.0.0` serves the network; without `--api-key` (or `--tls-client-ca`) a warning is printed. |
 | `--port` | `8080` | Port. |
+| `--tls-cert FILE` | none | PEM certificate chain for native HTTPS (alias `--ssl-cert-file`; requires `--tls-key`; hot-reloaded on update; section 4a). Env `DECODRS_TLS_CERT`. |
+| `--tls-key FILE` | none | PEM private key for native HTTPS (alias `--ssl-key-file`; requires `--tls-cert`; PKCS#8, PKCS#1 RSA, or SEC1 EC). Env `DECODRS_TLS_KEY`. |
+| `--tls-client-ca FILE` | none | PEM CA bundle to require and verify client certificates (mutual TLS; requires `--tls-cert` and `--tls-key`). Env `DECODRS_TLS_CLIENT_CA`. |
 | `--max-tokens-cap N` | none | Most tokens any request may generate. A larger `max_tokens` is clamped, and a request without one gets the context left, up to N. |
 | `--request-timeout SECONDS` | none | Stop a generation after this long (section 6a). Fractions allowed. |
 | `--api-key KEY` | none | Require `Authorization: Bearer KEY` or `x-api-key: KEY` (section 4). Accepts `label:secret` or bare `secret`; repeat or comma-separate. Env `DECODRS_API_KEY`. |
@@ -146,11 +149,11 @@ models:
 ```
 
 Each entry takes any option of a model (section 2). Its own values win over the router's command
-line, which wins over the top-level keys. The router's own settings (`host`, `port`, `api-key`,
-`api-key-file`, `cors-origin`, `rate-limit-rpm`, `max-concurrent-per-key`, `alias`,
+line, which wins over the top-level keys. The router's own settings (`host`, `port`, `tls-cert`, `tls-key`, `tls-client-ca`, `api-key`,
+`api-key-file`, `generate-api-key`, `cors-origin`, `rate-limit-rpm`, `max-concurrent-per-key`, `alias`,
 `model-load-timeout`, `model-idle-timeout`) are not valid
-in an entry: the router checks keys and limits itself, and the name of the entry is the model's
-name. The models' servers get no API key, and they listen on loopback only.
+in an entry: the router terminates TLS and checks keys and limits itself, and the name of the entry is the model's
+name. The models' servers get no API key or TLS settings, and they listen on loopback only.
 
 - **Choosing a model**: the `model` field of a request (`?model=` for a GET such as `/props`). A
   name that is not one of the entries gets 404. A request without `model` goes to the loaded model,
@@ -203,8 +206,35 @@ every route except `/health` and `/v1/health` needs `Authorization: Bearer <key>
 
 Keys are compared in constant time and never logged. Put keys in `DECODRS_API_KEY` or a `chmod 600`
 `--api-key-file` rather than a world-readable file. Listening beyond loopback without a key prints
-a warning at start-up. The key authenticates, it does not encrypt: for use across a network put a
-reverse proxy (nginx, Caddy) or Tailscale/WireGuard with TLS in front.
+a warning at start-up. The key authenticates, it does not encrypt: for use across a network enable
+native TLS below, or put a reverse proxy (nginx, Caddy) or Tailscale/WireGuard with TLS in front.
+
+### 4a. TLS / HTTPS
+
+Pass `--tls-cert` (alias `--ssl-cert-file`) and `--tls-key` (alias `--ssl-key-file`), or set
+`tls_cert` / `tls_key` in `config.yaml` (or `DECODRS_TLS_CERT` / `DECODRS_TLS_KEY`), to serve HTTPS
+directly with TLS 1.2/1.3 and HTTP/2 + HTTP/1.1 ALPN negotiation:
+
+```bash
+decodrs-server -m /models/model.gguf --host 0.0.0.0 --port 8443 \
+  --tls-cert /etc/letsencrypt/live/example.com/fullchain.pem \
+  --tls-key /etc/letsencrypt/live/example.com/privkey.pem \
+  --api-key-file ~/.config/decodrs/keys.txt
+```
+
+- **Fail-fast validation:** The certificate chain, private key (PKCS#8, PKCS#1 RSA, or SEC1 EC),
+  and key-to-certificate match are checked at start-up before loading the model. A key file with
+  group/world permissions (`mode & 0077 != 0`) logs a warning recommending `chmod 600`.
+- **Zero-downtime certificate renewal:** Updated certificate and key files on disk (including
+  symlink swaps such as Let's Encrypt / certbot renewals) are picked up automatically on the next
+  TLS handshake without restarting the server or unloading GPU models. If one file is written
+  before the other (causing a brief mismatch), the server keeps serving the previous valid
+  certificate until both files match.
+- **Mutual TLS (`--tls-client-ca` / `DECODRS_TLS_CLIENT_CA`):** Provide a PEM CA bundle to require
+  every TLS client (including `/health` probes) to present a valid certificate signed by one of
+  those CAs. Can be used alone or alongside API keys.
+- **Model-swap router (`models:`):** TLS is terminated by the router on its public listener; child
+  model processes receive plain HTTP over loopback only.
 
 ## 5. Run as a systemd user service
 

@@ -6,8 +6,11 @@
 # Sensible values for a machine with two GPUs (2 x RTX 3090 24 GB).
 
 # --- network ---------------------------------------------------------------
-host: 127.0.0.1          # 0.0.0.0 to serve the LAN (then set api_key, and see docs/serving.md on TLS)
+host: 127.0.0.1          # 0.0.0.0 to serve the LAN (then set api_key and tls_cert/tls_key)
 port: 8080
+# tls_cert: /etc/letsencrypt/live/example.com/fullchain.pem  # PEM cert chain (hot-reloaded on update)
+# tls_key: /etc/letsencrypt/live/example.com/privkey.pem     # PEM private key (chmod 600)
+# tls_client_ca: /path/to/client-ca.pem                      # optional: require client certs (mTLS)
 # api_key: sk-change-me  # clients send "Authorization: Bearer <key>" or "x-api-key: <key>";
                          # accepts "label:secret" or bare secret; a list or "k1,k2" for several.
                          # Prefer DECODRS_API_KEY or api_key_file on shared machines.

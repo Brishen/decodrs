@@ -78,6 +78,18 @@ struct Args {
     /// Port to listen on.
     #[arg(long, default_value_t = 8080)]
     port: u16,
+    /// PEM certificate chain file to enable HTTPS (requires --tls-key;
+    /// hot-reloaded on update).
+    #[arg(long, alias = "ssl-cert-file", env = "DECODRS_TLS_CERT", value_name = "FILE")]
+    tls_cert: Option<std::path::PathBuf>,
+    /// PEM private key file for HTTPS (requires --tls-cert; PKCS#8, PKCS#1 RSA,
+    /// or SEC1 EC).
+    #[arg(long, alias = "ssl-key-file", env = "DECODRS_TLS_KEY", value_name = "FILE")]
+    tls_key: Option<std::path::PathBuf>,
+    /// PEM CA bundle to require and verify client certificates (mutual TLS;
+    /// requires --tls-cert and --tls-key).
+    #[arg(long, env = "DECODRS_TLS_CLIENT_CA", value_name = "FILE")]
+    tls_client_ca: Option<std::path::PathBuf>,
     /// Path to the GGUF model. With a `models:` map in the config file: the
     /// model (a name of the map, or a path) to load at start-up.
     #[arg(short = 'm', long)]
@@ -470,7 +482,8 @@ fn parse_args(argv: Vec<String>) -> Parsed {
 /// (clap ids). A `models:` entry may not set them, except `model`.
 const ROUTER_ONLY: &[&str] = &[
     "config", "print_config", "api_key", "api_key_file", "generate_api_key", "cors_origin", "rate_limit_rpm",
-    "max_concurrent_per_key", "host", "port", "model", "alias", "model_load_timeout", "model_idle_timeout", "router_child",
+    "max_concurrent_per_key", "tls_cert", "tls_key", "tls_client_ca", "host", "port", "model", "alias",
+    "model_load_timeout", "model_idle_timeout", "router_child",
 ];
 
 /// The models of a `models:` map, each with the arguments of its server:
@@ -552,6 +565,50 @@ fn swap_models(cmd: &clap::Command, m: &clap::ArgMatches, args: &Args, models: &
     Ok((specs, preload))
 }
 
+/// Validate and load TLS settings early (before loading a model).
+fn load_tls(args: &Args) -> Option<decodrs_server::tls::TlsServer> {
+    let cfg = decodrs_server::tls::TlsConfig::from_options(
+        args.tls_cert.clone(),
+        args.tls_key.clone(),
+        args.tls_client_ca.clone(),
+    )
+    .unwrap_or_else(|e| {
+        eprintln!("error: {e}");
+        std::process::exit(2);
+    })?;
+    Some(decodrs_server::tls::TlsServer::load(cfg).unwrap_or_else(|e| {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    }))
+}
+
+fn log_tls(tls: Option<&decodrs_server::tls::TlsServer>) {
+    let Some(t) = tls else { return };
+    let cfg = t.config();
+    eprintln!(
+        "srv  tls: HTTPS enabled (cert: {}, key: {}; hot-reloading on update)",
+        cfg.cert_path.display(),
+        cfg.key_path.display()
+    );
+    if let Some(ref ca) = cfg.client_ca_path {
+        eprintln!("srv  tls: mutual TLS client verification enabled (ca: {})", ca.display());
+    }
+}
+
+async fn serve_app(
+    listener: tokio::net::TcpListener,
+    app: axum::Router,
+    tls: Option<decodrs_server::tls::TlsServer>,
+) {
+    let res = match tls {
+        Some(t) => decodrs_server::tls::serve(listener, app, t, shutdown_signal()).await,
+        None => axum::serve(listener, app).with_graceful_shutdown(shutdown_signal()).await,
+    };
+    if let Err(e) = res {
+        eprintln!("server error: {e}");
+    }
+}
+
 /// Serve the `models:` of the config file, one loaded at a time (see `decodrs_server::swap`).
 async fn run_router(p: Parsed, models: &serde_yaml_ng::Value) {
     let args = &p.args;
@@ -561,6 +618,7 @@ async fn run_router(p: Parsed, models: &serde_yaml_ng::Value) {
         eprintln!("error: {e}");
         std::process::exit(2);
     });
+    let tls = load_tls(args);
     let mut api_keys = args.api_key.clone();
     let generated_key = args.generate_api_key.then(|| decodrs_server::auth::generate_api_key().unwrap_or_else(|e| {
         eprintln!("error: {e}");
@@ -610,17 +668,20 @@ async fn run_router(p: Parsed, models: &serde_yaml_ng::Value) {
             std::process::exit(1);
         }
     }
-    eprintln!("srv  llama_server: listening on http://{addr}");
+    let scheme = if tls.is_some() { "https" } else { "http" };
+    eprintln!("srv  llama_server: listening on {scheme}://{addr}");
+    log_tls(tls.as_ref());
     if let Some(k) = &generated_key {
         eprintln!("srv  llama_server: generated API key: {k}");
     }
-    if !auth_on && !decodrs_server::auth::is_loopback(&args.host) {
+    let mtls_on = tls.as_ref().is_some_and(|t| t.mtls_enabled());
+    if !auth_on && !mtls_on && !decodrs_server::auth::is_loopback(&args.host) {
         eprintln!("srv  llama_server: warning: listening on {} without --api-key or --api-key-file: anyone who can reach this address can use the models", args.host);
+    } else if auth_on && tls.is_none() && !decodrs_server::auth::is_loopback(&args.host) {
+        eprintln!("srv  llama_server: warning: listening on {} with API key auth but without TLS (--tls-cert/--tls-key): API keys are sent in plaintext unless a TLS reverse proxy is in front", args.host);
     }
     // SIGTERM too (systemd): the loaded model is stopped before the router exits
-    if let Err(e) = axum::serve(listener, app).with_graceful_shutdown(shutdown_signal()).await {
-        eprintln!("server error: {e}");
-    }
+    serve_app(listener, app, tls).await;
     swapper.shutdown().await;
 }
 
@@ -670,6 +731,7 @@ async fn main() {
         None if args.router_child => {}
         None => eprintln!("srv  llama_server: config file: none"),
     }
+    let tls = load_tls(&args);
     let inkling = args.model.as_deref().is_some_and(|p| sched_ink::is_inkling(p) || sched_q3::is_qwen3(p) || sched_q4::is_qwen4(p));
     if args.parallel > 1 && (args.backend == "cpu" || args.mock) && !(inkling && !args.mock) {
         eprintln!("srv  llama_server: warning: -np {} requested but this backend has 1 slot; using 1", args.parallel);
@@ -782,10 +844,13 @@ async fn main() {
         }
     };
     eprintln!("srv  llama_server: model loaded");
-    eprintln!("srv  llama_server: listening on http://{addr}");
+    let scheme = if tls.is_some() { "https" } else { "http" };
+    eprintln!("srv  llama_server: listening on {scheme}://{addr}");
+    log_tls(tls.as_ref());
     let auth_on = generated_key.is_some()
         || args.api_key_file.is_some()
         || args.api_key.iter().any(|k| !k.trim().is_empty());
+    let mtls_on = tls.as_ref().is_some_and(|t| t.mtls_enabled());
     if let Some(ref k) = generated_key {
         eprintln!("srv  llama_server: generated API key: {k}");
     }
@@ -795,7 +860,10 @@ async fn main() {
         } else {
             eprintln!("srv  llama_server: API key required on every route except /health");
         }
-    } else if !decodrs_server::auth::is_loopback(&args.host) {
+        if tls.is_none() && !decodrs_server::auth::is_loopback(&args.host) {
+            eprintln!("srv  llama_server: warning: listening on {} with API key auth but without TLS (--tls-cert/--tls-key): API keys are sent in plaintext unless a TLS reverse proxy is in front", args.host);
+        }
+    } else if !mtls_on && !decodrs_server::auth::is_loopback(&args.host) {
         eprintln!("srv  llama_server: warning: listening on {} without --api-key or --api-key-file: anyone who can reach this address can use the model", args.host);
     }
     if !args.cors_origin.is_empty() {
@@ -807,12 +875,7 @@ async fn main() {
             args.rate_limit_rpm, args.max_concurrent_per_key
         );
     }
-    if let Err(e) = axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-    {
-        eprintln!("server error: {e}");
-    }
+    serve_app(listener, app, tls).await;
 }
 
 #[cfg(test)]
@@ -878,5 +941,18 @@ mod tests {
         assert_eq!(draft("-m m.gguf --spec-draft-n-max 16"), (true, 1));
         assert_eq!(draft("-m m.gguf --spec-type ngram-cache"), (true, 1));
         assert_eq!(draft("-m m.gguf --spec-draft-n-max many"), (true, 1));
+    }
+
+    #[test]
+    fn tls_flags_and_aliases() {
+        let a = parse("--mock --tls-cert /a/cert.pem --tls-key /a/key.pem --tls-client-ca /a/ca.pem");
+        assert_eq!(a.tls_cert.as_deref(), Some(std::path::Path::new("/a/cert.pem")));
+        assert_eq!(a.tls_key.as_deref(), Some(std::path::Path::new("/a/key.pem")));
+        assert_eq!(a.tls_client_ca.as_deref(), Some(std::path::Path::new("/a/ca.pem")));
+
+        let b = parse("--mock --ssl-cert-file /b/cert.pem --ssl-key-file /b/key.pem");
+        assert_eq!(b.tls_cert.as_deref(), Some(std::path::Path::new("/b/cert.pem")));
+        assert_eq!(b.tls_key.as_deref(), Some(std::path::Path::new("/b/key.pem")));
+        assert_eq!(b.tls_client_ca, None);
     }
 }

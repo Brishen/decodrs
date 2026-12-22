@@ -14,6 +14,7 @@ use crate::forward::{BatchCaps, BatchForward, PageId, RowKind, SeqId, SeqOut, Se
 pub struct GpuBatch<B: Backend + Send> {
     model: GpuModel<B>,
     batch: Option<Batch>,
+    media: bool,
 }
 
 impl<B: Backend + Send> GpuBatch<B> {
@@ -21,7 +22,7 @@ impl<B: Backend + Send> GpuBatch<B> {
     /// positions (`GpuOptions::rope_ctx`) and needs no context of its own.
     pub fn new(mut model: GpuModel<B>, opts: BatchOptions) -> Result<Self, String> {
         let batch = model.batch_new(opts)?;
-        Ok(GpuBatch { model, batch: Some(batch) })
+        Ok(GpuBatch { model, batch: Some(batch), media: false })
     }
     pub fn model(&self) -> &GpuModel<B> {
         &self.model
@@ -31,6 +32,11 @@ impl<B: Backend + Send> GpuBatch<B> {
     }
     pub fn batch_mut(&mut self) -> &mut Batch {
         self.batch.as_mut().expect("batch")
+    }
+    /// Take prompts with images, the placeholders of `store`.
+    pub fn set_media(&mut self, store: Option<decodrs_model::media::ImageStore>) {
+        self.batch_mut().set_media(store.clone());
+        self.media = store.is_some();
     }
     fn parts(&mut self) -> (&mut GpuModel<B>, &mut Batch) {
         (&mut self.model, self.batch.as_mut().expect("batch"))
@@ -94,6 +100,10 @@ impl<B: Backend + Send> BatchForward for GpuBatch<B> {
     }
 
     fn draft_resolve(&mut self, _seq: SeqId, _accepted: bool) {}
+
+    fn takes_images(&self) -> bool {
+        self.media
+    }
 
     fn release(&mut self, pages: &[PageId], slots: &[SlotId]) {
         let (m, b) = self.parts();

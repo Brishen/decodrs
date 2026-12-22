@@ -96,6 +96,7 @@ once, and `--backend gpu2` uses two cards. Add `--port 8080` (the default) or an
 | Qwen3-0.6B, many short requests | 1x 3090 | `decodrs-server -m qwen3-0.6b-q8_0.gguf -np 64 -c 4096` |
 | Qwen3.5-27B dense, K-quants (e.g. Gliese Q5_K_M), one slot | 1x 3090 | `DECODRS_PASS_REPLAY=1 decodrs-server -m Gliese-Qwen3.5-27B-Abliterated-Caption.Q5_K_M.gguf -c 32768` |
 | Qwen3.5-27B dense, K-quants, drafted by its 0.8B sibling (fastest single request) | 2x 3090 | `DECODRS_PASS_REPLAY=1 decodrs-server -m Gliese-Qwen3.5-27B-Abliterated-Caption.Q5_K_M.gguf -md Gliese-Qwen3.5-0.8B-Abliterated-Caption.Q8_0.gguf -c 32768 --backend gpu2` |
+| the same with image input (vision projector) | 2x 3090 | add `--mmproj Gliese-Qwen3.5-27B-Abliterated-Caption.mmproj-Q8_0.gguf` |
 | Qwen3.5-27B dense, K-quants, 16 requests at once (most throughput) | 2x 3090 | `DECODRS_PASS_REPLAY=1 decodrs-server -m Gliese-Qwen3.5-27B-Abliterated-Caption.Q5_K_M.gguf -c 8192 -np 16 --backend gpu2 --placement replica` |
 | Qwen3.5-27B dense, K-quants, layers and FFNs split, no draft model | 2x 3090 | `DECODRS_PASS_REPLAY=1 decodrs-server -m Gliese-Qwen3.5-27B-Abliterated-Caption.Q5_K_M.gguf -c 32768 --backend gpu2` |
 
@@ -268,6 +269,43 @@ than the 0.8B and costs more per guess.
 Its reference uses two cards, as does the `--backend gpu2` row, which also splits each FFN's hidden
 width between the cards for decode (see [`docs/dual-3090.md`](docs/dual-3090.md); results then differ
 from one card's at the rounding-noise level and pass the same gates).
+
+### Images (Qwen3.5-27B Q5_K_M with its Qwen3-VL projector, 2026-12-21)
+
+`--mmproj` loads the vision projector (`clip.projector_type = qwen3vl_merger`): chat messages may then
+carry `image_url` parts with `data:` URIs, as with llama-server. The image is resized as llama.cpp's mtmd
+does it (Pillow bicubic, 32-pixel cells, 8..2116 tokens; `--image-min-tokens`, `--image-max-tokens`),
+encoded on the first GPU (the ViT's products on the f16 tensor cores) and enters the prompt as
+`<|vision_start|>` embeddings `<|vision_end|>` with the 2D M-RoPE positions of llama.cpp. The rendered
+prompts and their token counts are llama-server's; the same image reuses the prompt cache.
+
+Four PNGs (`crates/decodrs-model/tests/fixtures/gliese27v`), "Describe this image.", 200 tokens:
+
+| Image (image tokens) | llama.cpp, 2x 3090: prompt / decode | decodrs, 2x 3090 + 0.8B drafter: first token / decode |
+|---|---|---|
+| 768x512 (384) | 1.12 s / 39.3 tok/s | 1.14 s / 54.9 tok/s |
+| 448x640 (280) | 1.08 s / 39.5 tok/s | 0.99 s / 51.6 tok/s |
+| 500x333 (160) | 1.05 s / 39.4 tok/s | 0.83 s / 67.9 tok/s |
+| 64x64 (9) | 0.94 s / 39.5 tok/s | 0.64 s / 64.3 tok/s |
+
+The encoder takes 72 ms for 384 image tokens (attention on the tensor cores with two-part f16 operands). Logprobs match llama-server's within its own spread when
+only its encoder moves from CUDA to the CPU (`tests/gliese27_vision.rs`); the draft model does not see the
+image (it drafts after `<|image_pad|>` tokens) and still speeds captions up. Remote image URLs are not fetched.
+
+Images work with `-np > 1` too: an encoder on every card (`DECODRS_VISION_ENCODERS=1` for one) and one
+store of encoded images serve every slot and every card. Clients each sending a new image (128 tokens each,
+prompt cache on, `--backend gpu2 --placement replica -np 8 -c 8192`), first token median / max:
+
+| Clients | Aggregate | First token |
+|---|---|---|
+| 1 | 32 tok/s | 0.55 s |
+| 4 | 104 tok/s | 0.88 / 0.99 s |
+| 8 | 152 tok/s | 1.30 / 2.48 s |
+| 16 | 216 tok/s | 2.11 / 4.11 s |
+
+(One encoder with all-f32 attention, as first written: 175 tok/s and 3.19 / 6.39 s at 16 clients.) Most of
+what remains is the language model reading the image tokens; an image sent again skips the encoder and,
+with its prompt, the prefill (first token 0.05 - 0.3 s).
 
 ### Several requests at once (Qwen3.5-27B Q5_K_M, 2026-12-21)
 

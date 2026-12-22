@@ -111,12 +111,13 @@ pub fn router<E: Engine + ?Sized + 'static>(
     let template = engine
         .chat_template()
         .unwrap_or_else(|| decodrs_chat::DECODRS_CHAT_TEMPLATE.to_string());
-    let formatter = ChatFormatter::new(
+    let mut formatter = ChatFormatter::new(
         &template,
         &engine.bos_token(),
         &engine.eos_token(),
         cfg.chat.clone(),
     )?;
+    formatter.set_allow_images(engine.supports_images());
     let auth_cfg = auth::AuthConfig {
         api_keys: cfg.api_keys.clone(),
         api_key_file: cfg.api_key_file.clone(),

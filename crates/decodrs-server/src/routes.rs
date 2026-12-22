@@ -55,7 +55,7 @@ pub(crate) async fn props<E: Engine + ?Sized + 'static>(State(st): State<Arc<App
             "bos_token": st.formatter.bos_token,
             "eos_token": st.formatter.eos_token,
             "build_info": build_info(),
-            "modalities": {"vision": false, "audio": false, "video": false},
+            "modalities": {"vision": st.engine.supports_images(), "audio": false, "video": false},
         }),
     )
 }

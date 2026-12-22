@@ -108,6 +108,22 @@ impl<B: Backend + Send, C: Backend + Send> DraftPair<B, C> {
     }
 }
 
+impl<B: Backend + Send, C: Backend + Send> DraftPair<B, C> {
+    /// [`crate::media::ImageEval`]: the target evaluates the image; the draft
+    /// model (no vision encoder) sees `pad` in its place, which only makes its
+    /// guesses about what follows worse.
+    pub fn eval_image_rows(&mut self, img: &crate::vision::ImageEmbd, i0: usize, ids: &[u32], want_logits: bool, pad: u32) -> Result<Option<Vec<f32>>, String> {
+        self.catch_up()?;
+        let pads = vec![pad; ids.len()];
+        if pads.len() <= self.draft.chunk_capacity() {
+            self.draft.eval_argmax(&pads)?;
+        } else {
+            self.draft.eval(&pads)?;
+        }
+        self.target.eval_image_rows(img, i0, ids, want_logits)
+    }
+}
+
 impl<B: Backend + Send, C: Backend + Send> Forward for DraftPair<B, C> {
     fn n_ctx(&self) -> usize {
         self.target.n_ctx()

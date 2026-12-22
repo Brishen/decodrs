@@ -539,6 +539,8 @@ struct Slots {
 
 struct Snapshot {
     buf: Buf,
+    /// [`GpuModel`]'s `rope_off` at the snapshot
+    rope_off: i64,
     /// The tokens at positions `0..pos`; `pos == tokens.len()`.
     tokens: Vec<u32>,
     /// Cleared when different tokens were evaluated below `pos`.
@@ -624,11 +626,23 @@ pub struct GpuModel<B: Backend> {
     kspec: Option<draft::KSpec>,
     /// symmetric 2-GPU tensor-parallel trunk (`devices == 2 && !ptq`)
     tp2: Option<tp2::Tp2>,
+    /// rope position minus KV position of the tokens to come: an image of
+    /// `nx x ny` tokens takes `nx * ny` positions of the cache but advances
+    /// the rope position by `max(nx, ny)` (M-RoPE)
+    rope_off: i64,
+    /// the next pass: rope table of its rows instead of the text table, and
+    /// whether its input rows are already in `slots.x` (an image)
+    cs_override: Option<View>,
+    embd_ready: bool,
 }
 
 /// Most logit rows one pass returns ([`GpuModel::eval_spec`]: the token and
 /// up to `MAX_LOGIT_ROWS - 1` drafts).
 pub const MAX_LOGIT_ROWS: usize = 9;
+
+/// Rows past the positions of the RoPE table: the image tokens of one
+/// multi-sequence pass get their M-RoPE rows there.
+pub(crate) const IMAGE_ROPE_ROWS: usize = 4096;
 
 fn tensor<'a>(g: &'a GgufFile, name: &str) -> Result<&'a TensorInfo, ModelError> {
     g.tensor(name).ok_or_else(|| ModelError::MissingTensor(name.into()))
@@ -933,6 +947,8 @@ impl<B: Backend> GpuModel<B> {
                 cs.push(s);
             }
         }
+        // spare rows past the positions: per-pass M-RoPE rows of image tokens
+        cs.resize((rope_ctx + IMAGE_ROPE_ROWS) * hp.n_rot, 0.0);
         let rope = be.alloc_f32(&cs).map_err(dev)?;
         drop(cs);
 
@@ -1208,6 +1224,9 @@ impl<B: Backend> GpuModel<B> {
             ptq,
             kspec,
             tp2: tp2_state,
+            rope_off: 0,
+            cs_override: None,
+            embd_ready: false,
         })
     }
 
@@ -1358,7 +1377,8 @@ impl<B: Backend> GpuModel<B> {
         self.touch_state();
         self.be.set_pass_replay_paused(tokens.len() > 16)?;
         debug_assert!(logit_rows <= MAX_LOGIT_ROWS.min(tokens.len()) && spec < tokens.len());
-        let GpuModel { be, hp, layers, slots: s, prof, embd, host_embd, gguf, embd_fold, rope, out_norm, output, n_past, mtp, .. } = self;
+        let GpuModel { be, hp, layers, slots: s, prof, embd, host_embd, gguf, embd_fold, rope, out_norm, output, n_past, mtp, rope_off, cs_override, embd_ready, .. } = self;
+        let embd_ready = std::mem::take(embd_ready);
         let nc = tokens.len() - spec;
         let n = tokens.len();
         let p0 = *n_past;
@@ -1368,7 +1388,11 @@ impl<B: Backend> GpuModel<B> {
         let (conv_dim, key_dim, value_dim) = (hp.gdn_conv_dim(), hp.gdn_key_dim(), hp.gdn_value_dim());
         let (d, nk, nv) = (hp.gdn_head_dim(), hp.gdn_k_heads(), hp.gdn_v_heads());
         let (attn_w, kv_w, hd, nh, nkv) = (hp.n_embd_attn(), hp.n_embd_kv(), hp.n_embd_head_k, hp.n_head, hp.n_head_kv);
-        let cs = rope.at_f32(p0 * hp.n_rot);
+        // text continues at the rope position (n_past + rope_off); an image pass brings its own table
+        let cs = match cs_override.take() {
+            Some(v) => v,
+            None => rope.at_f32((p0 as i64 + *rope_off) as usize * hp.n_rot),
+        };
         let mut r = Run { be, prof: prof.as_mut(), trace, n };
         if let Some(p) = r.prof.as_deref_mut() {
             r.be.sync()?;
@@ -1381,7 +1405,9 @@ impl<B: Backend> GpuModel<B> {
             }};
         }
 
-        Self::embed_tokens(r.be, *embd, host_embd.as_ref(), gguf, e, tokens, s.x)?;
+        if !embd_ready {
+            Self::embed_tokens(r.be, *embd, host_embd.as_ref(), gguf, e, tokens, s.x)?;
+        }
         r.tick("embed")?;
         if let Some(f) = embd_fold {
             // latent row z -> signs * (H z)
@@ -1599,7 +1625,7 @@ impl<B: Backend> GpuModel<B> {
         if self.logical_n_past() + tokens.len() > self.opts.n_ctx {
             return Err(format!("context overflow: {} tokens at position {} exceed n_ctx {}", tokens.len(), self.logical_n_past(), self.opts.n_ctx));
         }
-        if let Some(bad) = tokens.iter().find(|t| **t as usize >= self.hp.n_vocab) {
+        if let Some(bad) = tokens.iter().find(|t| **t as usize >= self.hp.n_vocab).filter(|_| !self.embd_ready) {
             return Err(format!("token id {bad} out of range (n_vocab {})", self.hp.n_vocab));
         }
         let r = self.flush().and_then(|_| {
@@ -1632,6 +1658,75 @@ impl<B: Backend> GpuModel<B> {
         self.pass(&tokens, rows, drafts.len())?;
         let ks = vec![k; rows];
         self.download_logits_rows(self.slots.logits, rows, &ks)
+    }
+
+    /// Evaluate an encoded image ([`crate::vision`]) at positions `n_past..`:
+    /// its embeddings take the place of token embeddings, image token `i`
+    /// gets the M-RoPE position `(p0, p0 + i / nx, p0 + i % nx)` (`p0` the
+    /// rope position of the first one) and the text after it continues at
+    /// `p0 + max(nx, ny)`. `ids` (one per image token, any values, e.g.
+    /// placeholders outside the vocabulary) stand for the image in the
+    /// history the snapshots are checked against. With `want_logits`,
+    /// returns the logits after the last image token.
+    pub fn eval_image(&mut self, img: &crate::vision::ImageEmbd, ids: &[u32], want_logits: bool) -> Result<Option<Vec<f32>>, String> {
+        self.eval_image_rows(img, 0, ids, want_logits)
+    }
+
+    /// [`GpuModel::eval_image`] of image tokens `i0 .. i0 + ids.len()` only
+    /// (an image split over passes): tokens `0 .. i0` must be the last ones
+    /// evaluated; the rope position moves on after the last token.
+    pub fn eval_image_rows(&mut self, img: &crate::vision::ImageEmbd, i0: usize, ids: &[u32], want_logits: bool) -> Result<Option<Vec<f32>>, String> {
+        let n_all = img.n_tokens();
+        if i0 + ids.len() > n_all || img.data.len() != n_all * img.n_embd || i0 > self.n_past {
+            return Err(format!("eval_image: rows {i0}..{} of an image of {n_all} tokens ({} values)", i0 + ids.len(), img.data.len()));
+        }
+        let n = ids.len();
+        if img.n_embd != self.hp.n_embd {
+            return Err(format!("image embeddings of width {} for a model of width {} (wrong mmproj?)", img.n_embd, self.hp.n_embd));
+        }
+        if n == 0 {
+            return Ok(None);
+        }
+        let (e, n_rot) = (self.hp.n_embd, self.hp.n_rot);
+        // rope position of image token 0 (tokens 0..i0 are already in)
+        let p0 = (self.n_past as i64 - i0 as i64 + self.rope_off) as usize;
+        let cap = self.chunk_capacity;
+        let cs_buf = self.be.alloc(cap * n_rot * 4).map_err(|e| e.to_string())?;
+        let mut r = Ok(());
+        for c0 in (0..n).step_by(cap) {
+            let c1 = (c0 + cap).min(n);
+            let mut cs = Vec::with_capacity((c1 - c0) * n_rot);
+            for i in i0 + c0..i0 + c1 {
+                for (c, s) in crate::ops::mrope_table(p0, p0 + i / img.nx, p0 + i % img.nx, n_rot, self.hp.rope_freq_base, self.hp.rope_sections) {
+                    cs.push(c);
+                    cs.push(s);
+                }
+            }
+            r = self.be.upload_f32(self.slots.x, &img.data[(i0 + c0) * e..(i0 + c1) * e]).and_then(|_| self.be.upload_f32(cs_buf.into(), &cs)).map_err(|e| e.to_string());
+            if r.is_err() {
+                self.poisoned = true;
+                break;
+            }
+            self.cs_override = Some(cs_buf.into());
+            self.embd_ready = true;
+            r = self.pass(&ids[c0..c1], (c1 == n && want_logits) as usize, 0);
+            self.cs_override = None;
+            self.embd_ready = false;
+            if r.is_err() {
+                break;
+            }
+        }
+        self.be.free(cs_buf).ok();
+        r?;
+        if i0 + n == n_all {
+            self.rope_off += img.nx.max(img.ny) as i64 - n_all as i64;
+        }
+        if !want_logits {
+            return Ok(None);
+        }
+        let mut logits = vec![0f32; self.hp.n_vocab];
+        self.be.download(self.slots.logits, decodrs_gpu::host::f32_bytes_mut(&mut logits)).map_err(|e| e.to_string())?;
+        Ok(Some(logits))
     }
 
     /// Evaluate `tokens` (at most a chunk) and return the most likely next
@@ -1871,6 +1966,7 @@ impl<B: Backend + Send> Forward for GpuModel<B> {
             m.ahead = None;
         }
         self.n_past = 0;
+        self.rope_off = 0;
         self.history.clear();
         self.poisoned = self.zero_state().is_err();
     }
@@ -1902,7 +1998,7 @@ impl<B: Backend + Send> Forward for GpuModel<B> {
         }
         let id = self.next_snapshot;
         self.next_snapshot += 1;
-        self.snapshots.insert(id, Snapshot { buf, tokens: self.history.clone(), valid: true });
+        self.snapshots.insert(id, Snapshot { buf, rope_off: self.rope_off, tokens: self.history.clone(), valid: true });
         Ok(id)
     }
 
@@ -1929,6 +2025,7 @@ impl<B: Backend + Send> Forward for GpuModel<B> {
             m.ahead = None;
         }
         self.n_past = s.tokens.len();
+        self.rope_off = s.rope_off;
         self.history.clear();
         self.history.extend_from_slice(&s.tokens);
         self.poisoned = false;

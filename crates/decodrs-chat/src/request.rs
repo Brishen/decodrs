@@ -94,6 +94,10 @@ pub struct PreparedChat {
     pub start: ParseStart,
     /// The model's chat format (selects the output parser).
     pub format: &'static dyn ChatFormat,
+    /// The images of the messages, in order: each stands at one
+    /// `media_marker` of `prompt` (none unless images are allowed).
+    pub media: Vec<Vec<u8>>,
+    pub media_marker: String,
 }
 
 impl PreparedChat {
@@ -108,6 +112,8 @@ struct Msg {
     role: String,
     content: String,
     parts: Vec<String>,
+    /// `parts[i]` is an image's media marker
+    part_media: Vec<bool>,
     has_parts: bool,
     reasoning: String,
     name: String,
@@ -117,18 +123,34 @@ struct Msg {
 
 impl Msg {
     fn render_content(&self) -> String {
-        if self.has_parts {
-            self.parts.join("\n")
-        } else {
-            self.content.clone()
+        if !self.has_parts {
+            return self.content.clone();
         }
+        // llama.cpp `common_chat_msg::to_json_oaicompat`: parts joined with a
+        // newline, none next to a media marker
+        let mut text = String::new();
+        let mut last_media = false;
+        for (i, p) in self.parts.iter().enumerate() {
+            let media = self.part_media.get(i).copied().unwrap_or(false);
+            if !media && !last_media && !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(p);
+            last_media = media;
+        }
+        text
+    }
+
+    fn has_media(&self) -> bool {
+        self.part_media.iter().any(|m| *m)
     }
 
     /// llama.cpp `common_chat_msg::to_json_oaicompat` followed by string-only normalisation.
     fn to_json(&self, typed: bool) -> Value {
         let mut m = Map::new();
         m.insert("role".into(), json!(self.role));
-        if typed && self.has_parts {
+        // a message with an image goes to the template as one string, as in llama.cpp
+        if typed && self.has_parts && !self.has_media() {
             let parts: Vec<Value> = self.parts.iter().map(|t| json!({"type": "text", "text": t})).collect();
             m.insert("content".into(), Value::Array(parts));
         } else {
@@ -167,7 +189,63 @@ fn str_field(v: &Value, key: &str) -> Option<String> {
     v.get(key).and_then(|x| x.as_str()).map(|s| s.to_string())
 }
 
-fn parse_messages(messages: &Value) -> Result<Vec<Msg>, ChatError> {
+/// Where image parts go: a marker in the message text, the bytes in `out`
+/// (`None`: images are refused).
+struct MediaSink<'a> {
+    marker: &'a str,
+    out: &'a mut Vec<Vec<u8>>,
+}
+
+/// The bytes of an `image_url` (a `data:` URI; remote URLs are not fetched).
+fn image_url_bytes(url: &str) -> Result<Vec<u8>, ChatError> {
+    if let Some(rest) = url.strip_prefix("data:") {
+        let Some((head, data)) = rest.split_once(',') else {
+            return err("malformed data URI in image_url");
+        };
+        if !head.ends_with(";base64") {
+            return err("image_url data URIs must be base64");
+        }
+        return base64_decode(data).ok_or_else(|| ChatError("invalid base64 in image_url".into()));
+    }
+    if url.starts_with("http://") || url.starts_with("https://") {
+        return err("remote image URLs are not fetched: send the image as a data: URI (data:image/png;base64,...)");
+    }
+    err("image_url must be a data: URI")
+}
+
+/// Standard base64 (padding optional, whitespace ignored).
+fn base64_decode(s: &str) -> Option<Vec<u8>> {
+    let val = |c: u8| -> Option<u32> {
+        Some(match c {
+            b'A'..=b'Z' => (c - b'A') as u32,
+            b'a'..=b'z' => (c - b'a') as u32 + 26,
+            b'0'..=b'9' => (c - b'0') as u32 + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return None,
+        })
+    };
+    let mut out = Vec::with_capacity(s.len() * 3 / 4);
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for &c in s.as_bytes() {
+        if c == b'=' {
+            break;
+        }
+        if c.is_ascii_whitespace() {
+            continue;
+        }
+        acc = (acc << 6) | val(c)?;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    Some(out)
+}
+
+fn parse_messages(messages: &Value, mut media: Option<MediaSink<'_>>) -> Result<Vec<Msg>, ChatError> {
     let Some(arr) = messages.as_array() else {
         return err("Expected 'messages' to be an array");
     };
@@ -199,9 +277,18 @@ fn parse_messages(messages: &Value) -> Result<Vec<Msg>, ChatError> {
                 for p in parts {
                     let ty = p.get("type").and_then(|t| t.as_str()).unwrap_or("");
                     match ty {
-                        "text" => msg.parts.push(str_field(p, "text").unwrap_or_default()),
+                        "text" => {
+                            msg.parts.push(str_field(p, "text").unwrap_or_default());
+                            msg.part_media.push(false);
+                        }
                         "image_url" => {
-                            return err("image input is not supported - hint: if this is unexpected, you may need to provide the mmproj")
+                            let Some(sink) = media.as_mut() else {
+                                return err("image input is not supported - hint: if this is unexpected, you may need to provide the mmproj");
+                            };
+                            let url = p.get("image_url").and_then(|u| u.get("url").and_then(|v| v.as_str()).or_else(|| u.as_str())).unwrap_or("");
+                            sink.out.push(image_url_bytes(url)?);
+                            msg.parts.push(sink.marker.to_string());
+                            msg.part_media.push(true);
                         }
                         "input_audio" => return err("audio input is not supported"),
                         "input_video" => return err("video input is not supported"),
@@ -363,9 +450,18 @@ pub struct ChatFormatter {
     pub defaults: ChatDefaults,
     pub bos_token: String,
     pub eos_token: String,
+    /// `image_url` parts are taken (the engine has a vision projector)
+    allow_images: bool,
+    /// stands for an image in the rendered prompt; random per process, as
+    /// llama.cpp's, so message text cannot forge one
+    media_marker: String,
 }
 
 impl ChatFormatter {
+    /// Take `image_url` parts (see [`PreparedChat::media`]).
+    pub fn set_allow_images(&mut self, on: bool) {
+        self.allow_images = on;
+    }
     pub fn new(
         template_source: &str,
         bos_token: &str,
@@ -404,6 +500,14 @@ impl ChatFormatter {
             defaults,
             bos_token: bos_token.into(),
             eos_token: eos_token.into(),
+            allow_images: false,
+            media_marker: {
+                use std::hash::{BuildHasher, Hasher};
+                let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+                h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+                h.write_u32(std::process::id());
+                format!("<__media_{:016x}__>", h.finish())
+            },
         })
     }
 
@@ -425,7 +529,9 @@ impl ChatFormatter {
         let Some(messages) = body.get("messages") else {
             return err("'messages' is required");
         };
-        let mut msgs = parse_messages(messages)?;
+        let mut media = Vec::new();
+        let sink = self.allow_images.then(|| MediaSink { marker: &self.media_marker, out: &mut media });
+        let mut msgs = parse_messages(messages, sink)?;
         let tools = parse_tools(body.get("tools"))?;
 
         let tool_choice = match body.get("tool_choice") {
@@ -654,6 +760,8 @@ impl ChatFormatter {
             context,
             start,
             format: self.format,
+            media,
+            media_marker: self.media_marker.clone(),
         })
     }
 }

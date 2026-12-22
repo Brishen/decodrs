@@ -112,6 +112,20 @@ pub trait Engine: Send + Sync {
         params: &GenParams,
         on_token: &mut dyn FnMut(u32) -> bool,
     ) -> Result<(GenStats, StopReason), String>;
+    /// Whether [`add_media`](Self::add_media) takes images (a vision
+    /// projector is loaded).
+    fn supports_images(&self) -> bool {
+        false
+    }
+    /// Take an encoded image (PNG, JPEG, ...) for the next prompts: the
+    /// token ids that stand for it in a prompt, the model's begin and end
+    /// markers included (e.g. `<|vision_start|>` placeholders
+    /// `<|vision_end|>`). The same image gives the same ids, so a prompt
+    /// cache can reuse it.
+    fn add_media(&self, data: &[u8]) -> Result<Vec<u32>, String> {
+        let _ = data;
+        Err(MEDIA_UNSUPPORTED.into())
+    }
     /// Measurements for `/metrics`; nothing by default. Must not block on
     /// the engine's request path.
     fn metrics(&self) -> Vec<EngineMetric> {
@@ -135,6 +149,9 @@ pub enum Logits {
 /// Identifier of a saved model state (see [`Forward::snapshot`]).
 pub type SnapshotId = u64;
 
+/// The error of an engine without a vision projector (llama-server's wording).
+pub const MEDIA_UNSUPPORTED: &str = "image input is not supported - hint: if this is unexpected, you may need to provide the mmproj";
+
 /// One sequence of a loaded model: the stateful forward pass an [`Engine`] is
 /// built on. The model has recurrent layers, so its state cannot be truncated
 /// to an arbitrary position; rewinding is only possible to a snapshot.
@@ -155,6 +172,19 @@ pub trait Forward: Send {
     /// Only valid if the tokens up to that position are the ones it was taken with.
     fn restore(&mut self, id: SnapshotId) -> Result<(), String>;
     fn drop_snapshot(&mut self, id: SnapshotId);
+
+    /// [`Engine::supports_images`] of the forward pass.
+    fn supports_images(&self) -> bool {
+        false
+    }
+
+    /// [`Engine::add_media`] of the forward pass: encode the image now and
+    /// return its token ids. Ids at or above `n_vocab()` may stand for image
+    /// positions; only this forward pass gives them meaning.
+    fn add_media(&mut self, data: &[u8]) -> Result<Vec<u32>, String> {
+        let _ = data;
+        Err(MEDIA_UNSUPPORTED.into())
+    }
 
     // ---- draft-and-verify decoding (optional) ----
     //

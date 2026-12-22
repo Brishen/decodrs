@@ -531,7 +531,8 @@ impl<B: Backend> GpuModel<B> {
         self.touch_state();
         self.be.set_pass_replay_paused(tokens.len() > 16)?;
         debug_assert!(logit_rows <= MAX_LOGIT_ROWS.min(tokens.len()) && spec < tokens.len());
-        let GpuModel { be, hp, tp2, slots: s0, prof, embd, host_embd, gguf, rope, out_norm, output, n_past, .. } = self;
+        let GpuModel { be, hp, tp2, slots: s0, prof, embd, host_embd, gguf, rope, out_norm, output, n_past, rope_off, cs_override, embd_ready, .. } = self;
+        let embd_ready = std::mem::take(embd_ready);
         let tp2 = tp2.as_ref().expect("forward_tp2 called without tp2");
         let s1 = &tp2.slots1;
         let nc = tokens.len() - spec;
@@ -542,14 +543,23 @@ impl<B: Backend> GpuModel<B> {
         let (conv_h, value_h) = (hp.gdn_conv_dim() / 2, hp.gdn_value_dim() / 2);
         let (d, nk_h, nv_h) = (hp.gdn_head_dim(), hp.gdn_k_heads() / 2, hp.gdn_v_heads() / 2);
         let (kv_h, hd, nh_h, nkv_h) = (hp.n_embd_kv() / 2, hp.n_embd_head_k, hp.n_head / 2, hp.n_head_kv / 2);
-        let cs = rope.at_f32(p0 * hp.n_rot);
+        let custom_cs = cs_override.take();
+        let cs = match custom_cs {
+            Some(v) => v,
+            None => rope.at_f32((p0 as i64 + *rope_off) as usize * hp.n_rot),
+        };
         let mut r = Run { be, prof: prof.as_mut(), trace, n };
         if let Some(p) = r.prof.as_deref_mut() {
             r.be.sync()?;
             p.last = Some(Instant::now());
         }
+        if let Some(v) = custom_cs {
+            r.be.mirror(v, n * hp.n_rot * 4)?;
+        }
 
-        Self::embed_tokens(r.be, *embd, host_embd.as_ref(), gguf, e, tokens, s0.x)?;
+        if !embd_ready {
+            Self::embed_tokens(r.be, *embd, host_embd.as_ref(), gguf, e, tokens, s0.x)?;
+        }
         r.be.mirror(s0.x, n * e * 4)?;
         r.tick("embed+mirror")?;
         r.emit(None, "input_embed", s0.x, e)?;

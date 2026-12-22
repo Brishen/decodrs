@@ -32,6 +32,7 @@ pub struct ModelEngine {
     gvocab: Arc<GrammarVocab>,
     meta: ChatMeta,
     n_ctx: usize,
+    images: bool,
     session: Mutex<Session>,
 }
 
@@ -45,6 +46,7 @@ impl ModelEngine {
         cache: CacheConfig,
     ) -> Self {
         let n_ctx = forward.n_ctx();
+        let images = forward.supports_images();
         let gvocab = Arc::new(GrammarVocab::from_tokenizer(&tokenizer));
         let mut session = Session::new(forward, cache, tokenizer.eog_ids().to_vec());
         session.set_grammar_vocab(gvocab.clone());
@@ -53,6 +55,7 @@ impl ModelEngine {
             gvocab,
             meta,
             n_ctx,
+            images,
             session: Mutex::new(session),
         }
     }
@@ -97,6 +100,10 @@ impl Engine for ModelEngine {
     }
 
     fn token_bytes(&self, token: u32) -> Vec<u8> {
+        // ids past the vocabulary stand for image positions: no text
+        if token as usize >= self.tok.n_vocab() {
+            return Vec::new();
+        }
         self.tok.token_bytes(token).to_vec()
     }
 
@@ -129,5 +136,13 @@ impl Engine for ModelEngine {
         let tok = &self.tok;
         self.session()
             .generate(prompt, params, &|t| tok.is_eog(t), on_token)
+    }
+
+    fn supports_images(&self) -> bool {
+        self.images
+    }
+
+    fn add_media(&self, data: &[u8]) -> Result<Vec<u32>, String> {
+        self.session().add_media(data)
     }
 }

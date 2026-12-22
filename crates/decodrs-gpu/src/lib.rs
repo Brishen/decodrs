@@ -41,6 +41,7 @@ pub mod qmat;
 pub mod require;
 pub mod resident;
 pub mod verify;
+pub mod vision;
 
 use std::fmt;
 
@@ -572,6 +573,32 @@ pub trait Backend {
     /// `y[i] = silu(gate[i]) * x[i]`, `silu(g) = g / (1 + exp(-g))`.
     /// (SwiGLU FFN, GDN gated norm.) In place OK.
     fn silu_mul(&mut self, gate: View, x: View, y: View, n: usize) -> Result<()>;
+
+    /// LayerNorm of `rows` rows of `dim` (`x, y: [rows][dim]`, in place OK):
+    /// `y = (x - mean) / sqrt(var + eps) * w + b` (ggml `norm`, `mul`, `add`;
+    /// the vision encoder). Defined by [`vision::layer_norm_rows`].
+    #[allow(clippy::too_many_arguments)]
+    fn layer_norm(&mut self, x: View, y: View, rows: usize, dim: usize, w: View, b: View, eps: f32) -> Result<()> {
+        vision::layer_norm_host(self, x, y, rows, dim, w, b, eps)
+    }
+
+    /// `y[r][c] = x[r][c] + b[c]` (`x, y: [rows][width]`, in place OK).
+    fn add_bias(&mut self, x: View, b: View, y: View, rows: usize, width: usize) -> Result<()> {
+        vision::add_bias_host(self, x, b, y, rows, width)
+    }
+
+    /// `y[i] = gelu(x[i])`, ggml's tanh form ([`vision::gelu`]). In place OK.
+    fn gelu(&mut self, x: View, y: View, n: usize) -> Result<()> {
+        vision::gelu_host(self, x, y, n)
+    }
+
+    /// Non-causal attention: every one of the `n` queries sees all `n` keys.
+    /// `q, k, v, out: [n][n_head][hd]`; scores times `scale`. Defined by
+    /// [`vision::attention_full_rows`].
+    #[allow(clippy::too_many_arguments)]
+    fn attention_full(&mut self, q: View, k: View, v: View, out: View, n: usize, n_head: usize, hd: usize, scale: f32) -> Result<()> {
+        vision::attention_full_host(self, q, k, v, out, n, n_head, hd, scale)
+    }
 
     /// `y[g*dim + i] = x[g*dim + i] * sigmoid(gate[g*gate_stride + i])`
     /// for `g < n_groups, i < dim` (attention output gate; the gate lives

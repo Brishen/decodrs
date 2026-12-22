@@ -47,6 +47,7 @@ impl SchedThread {
             .name("decodrs-sched".into())
             .spawn(move || {
                 let mut s = Scheduler::with_vocab(fwd.caps(), cfg, is_eog, Arc::new(WallClock::default()), gvocab);
+                s.set_images(fwd.takes_images());
                 g.update(&s);
                 let mut clock = StepClock::from_env();
                 let mut timed = Timed::new(fwd);
@@ -162,6 +163,9 @@ pub struct SchedEngine<V: Vocab> {
     vocab: Arc<V>,
     n_ctx: usize,
     thread: SchedThread,
+    /// where images become placeholders ([`Engine::add_media`]); the batch
+    /// forward pass reads the same store
+    media: Option<decodrs_model::media::ImageStore>,
 }
 
 impl<V: Vocab + 'static> SchedEngine<V> {
@@ -179,7 +183,14 @@ impl<V: Vocab + 'static> SchedEngine<V> {
         ));
         let v = vocab.clone();
         let thread = SchedThread::spawn_with_vocab(fwd, cfg, Arc::new(move |t| v.is_eog(t)), Some(gvocab));
-        Self { vocab, n_ctx, thread }
+        Self { vocab, n_ctx, thread, media: None }
+    }
+
+    /// Take images through `store` (the same store the batch forward pass
+    /// was given, [`crate::gpu::GpuBatch::set_media`]).
+    pub fn with_media(mut self, store: Option<decodrs_model::media::ImageStore>) -> Self {
+        self.media = store;
+        self
     }
 
     pub fn thread(&self) -> &SchedThread {
@@ -212,6 +223,17 @@ impl<V: Vocab + 'static> Engine for SchedEngine<V> {
 
     fn metrics(&self) -> Vec<decodrs_api::EngineMetric> {
         self.thread.gauges().metrics()
+    }
+
+    fn supports_images(&self) -> bool {
+        self.media.is_some()
+    }
+
+    fn add_media(&self, data: &[u8]) -> Result<Vec<u32>, String> {
+        match &self.media {
+            Some(m) => m.add(data),
+            None => Err(decodrs_api::MEDIA_UNSUPPORTED.into()),
+        }
     }
 
     /// Submit and block. `on_token` runs on the caller's thread; when it

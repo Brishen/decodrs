@@ -304,9 +304,10 @@ pub struct GdnSpecArgs {
     pub gate_stride: usize,
     /// `(alpha, beta)`, `[hv]` each: the gates of a pre-roll token 0.
     pub pre: Option<(View, View)>,
-    /// The last token is speculative: it produces its output but the state
-    /// is left as it was before it.
-    pub spec: bool,
+    /// The last `spec` tokens are speculative: they produce their outputs
+    /// (each from the state after the tokens before it) but the state is
+    /// left as it was before the first of them.
+    pub spec: usize,
 }
 
 /// A dense 6-bit matrix (GGUF `Q6_K` weights, exactly) on the backend,
@@ -775,7 +776,7 @@ pub trait Backend {
         let g = a.gdn;
         let (l, hv, s) = (g.n_tok, g.hv, g.s);
         let npre = a.pre.is_some() as usize;
-        if l < npre + a.spec as usize || a.gate_stride < hv {
+        if l < npre + a.spec || a.gate_stride < hv {
             return Err(Error::Shape("gdn_delta_spec: n_tok must cover the pre-roll and speculative tokens".into()));
         }
         if l == 0 {
@@ -793,11 +794,11 @@ pub trait Backend {
                 self.copy(g.alpha.add_f32((t - npre) * a.gate_stride), al.at_f32(t * hv), hv * 4)?;
                 self.copy(g.beta.add_f32((t - npre) * a.gate_stride), be.at_f32(t * hv), hv * 4)?;
             }
-            let n_upd = l - a.spec as usize;
+            let n_upd = l - a.spec;
             if n_upd > 0 {
                 self.gdn_delta(&GdnArgs { alpha: al.into(), beta: be.into(), n_tok: n_upd, ..g })?;
             }
-            if a.spec {
+            if a.spec > 0 {
                 let w = 2 * g.hk * s + hv * s;
                 self.copy(g.state, st.into(), hv * s * s * 4)?;
                 self.gdn_delta(&GdnArgs {
@@ -806,7 +807,7 @@ pub trait Backend {
                     beta: be.at_f32(n_upd * hv),
                     state: st.into(),
                     out: g.out.add_f32(n_upd * hv * s),
-                    n_tok: 1,
+                    n_tok: a.spec,
                     ..g
                 })?;
             }
@@ -1124,6 +1125,20 @@ pub trait Backend {
             }
         }
         Ok(best as u32)
+    }
+
+    /// [`Backend::argmax`], and whether another of the values lies within
+    /// `delta` of the largest (a draft head's confidence). A synchronisation point.
+    fn argmax_gap(&mut self, x: View, n: usize, delta: f32) -> Result<(u32, bool)> {
+        let v = self.download_f32(x, n)?;
+        let mut best = 0usize;
+        for (i, f) in v.iter().enumerate() {
+            if *f > v[best] {
+                best = i;
+            }
+        }
+        let close = v.iter().enumerate().any(|(i, f)| i != best && *f >= v[best] - delta);
+        Ok((best as u32, close))
     }
 
     // ------------------------------------------------ multi-sequence serving

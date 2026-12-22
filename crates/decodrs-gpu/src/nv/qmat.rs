@@ -174,6 +174,11 @@ impl NvBackend {
         let kind = match self.q_kind(w.fmt, w.rows, w.cols, pairs.ids != 0, pairs.rows) {
             _ if pairs.epi != Epi::None => QKernels::Mv,
             QKernels::Plain if kernel(w.fmt, QVar::Plain).is_none() => QKernels::Mv,
+            // more rows than the few-row kernel stages at once (wide inputs:
+            // ffn_down's 17408 columns fit 4) would read the weights twice;
+            // the tensor cores read them once (bench -- qw --only 27b/: 5 rows
+            // of a Q5_K ffn_down 158 us few-row, 91 us tensor cores)
+            QKernels::Mv if self.q_kernels == QKernels::Auto && pairs.ids == 0 && !pairs.gin && pairs.act.is_none() && pairs.n > super::qmv::mv_shape(w, pairs).nt => QKernels::Mma,
             k => k,
         };
         // few rows: the kernel rounds the activations itself (no launch)

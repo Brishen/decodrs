@@ -563,7 +563,7 @@ fn bench_draft(nv: &mut NvBackend, rep: &mut Report) {
             gdn: GdnArgs { qkv: qkv.into(), alpha: gates.at_f32(2 * hv), beta: gates.at_f32(3 * hv), dt_bias: dt.into(), a: a.into(), state: state.into(), out: go.into(), n_tok: 3, hk, hv, s: sd, eps: 1e-6 },
             gate_stride: 2 * hv,
             pre: Some((gates.into(), gates.at_f32(hv))),
-            spec: true,
+            spec: 1,
         })
         .unwrap()
     });

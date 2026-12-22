@@ -283,7 +283,7 @@ impl<B: Backend> GpuModel<B> {
                             };
                             be.conv_silu_spec(None, qkv.add_f32(r0 * conv_dim), conv_state, g.conv, cv.add_f32(r0 * conv_dim), 2, conv_dim, ks, 1)?;
                             tick!("conv_silu_spec");
-                            be.gdn_delta_spec(&GdnSpecArgs { gdn: args, gate_stride, pre: None, spec: true })?;
+                            be.gdn_delta_spec(&GdnSpecArgs { gdn: args, gate_stride, pre: None, spec: 1 })?;
                             tick!("gdn_delta_spec");
                         }
                     }

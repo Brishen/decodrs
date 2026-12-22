@@ -519,7 +519,7 @@ impl<B: Backend> GpuModel<B> {
                             gdn: GdnArgs { qkv: d.cv, alpha, beta, dt_bias: g.dt_bias, a: g.a, state: g.s_state, out: d.go, n_tok: rows, hk: nk, hv: nv, s: dd, eps },
                             gate_stride: stride,
                             pre: d.lag.then_some(pre),
-                            spec,
+                            spec: spec as usize,
                         })
                     );
                     let go = d.go.add_f32(npre * value_dim);
@@ -609,7 +609,7 @@ impl<B: Backend> GpuModel<B> {
                 gdn: GdnArgs { qkv: d.cv, alpha: old_g, beta: old_g, dt_bias: g.dt_bias, a: g.a, state: g.s_state, out: d.go, n_tok: 1, hk: nk, hv: nv, s: dd, eps: hp.f_norm_rms_eps },
                 gate_stride: 2 * nv,
                 pre: Some(pre),
-                spec: false,
+                spec: 0,
             })?;
         }
         d.lag = false;

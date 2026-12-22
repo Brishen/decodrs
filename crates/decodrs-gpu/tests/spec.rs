@@ -102,7 +102,7 @@ impl Gdn {
 /// gdn_delta_spec; gates of the non-pre-roll tokens are laid out with
 /// `stride` floats per token as [alpha | beta | junk]. Returns (out, state).
 #[allow(clippy::too_many_arguments)]
-fn gdn_spec(be: &mut dyn Backend, g: &Gdn, qkv: &[f32], alpha: &[f32], beta: &[f32], npre: usize, spec: bool, stride: usize) -> (Vec<f32>, Vec<f32>) {
+fn gdn_spec(be: &mut dyn Backend, g: &Gdn, qkv: &[f32], alpha: &[f32], beta: &[f32], npre: usize, spec: usize, stride: usize) -> (Vec<f32>, Vec<f32>) {
     let n = qkv.len() / g.w();
     let hv = g.hv;
     let mut gates = vec![7.7f32; (n - npre).max(1) * stride];
@@ -170,18 +170,18 @@ fn gdn_spec_equals_stepwise_gdn_bitwise() {
     let mut rng = Rng(12);
     for (hk, hv, s) in [(16usize, 48usize, 128usize), (2, 6, 64), (3, 3, 32)] {
         let g = Gdn { hk, hv, s, dt: rng.normals(hv, 0.5), a: rng.normals(hv, 0.3).iter().map(|v| -v.abs() - 0.05).collect(), state0: rng.normals(hv * s * s, 0.2) };
-        let qkv = rng.normals(3 * g.w(), 1.0);
-        let alpha = rng.normals(3 * hv, 1.0);
-        let beta = rng.normals(3 * hv, 1.0);
+        let qkv = rng.normals(7 * g.w(), 1.0);
+        let alpha = rng.normals(7 * hv, 1.0);
+        let beta = rng.normals(7 * hv, 1.0);
         let (o_ref, st_ref) = gdn_steps(&mut nv, &g, &qkv, &alpha, &beta);
-        for (npre, n, spec, stride) in [(0usize, 1usize, false, hv), (0, 2, true, 2 * hv), (0, 2, false, 2 * hv), (1, 3, true, 2 * hv), (1, 3, false, 2 * hv + 5), (1, 1, false, 2 * hv), (1, 2, true, 2 * hv), (0, 1, true, 2 * hv), (0, 3, false, 2 * hv)] {
+        for (npre, n, spec, stride) in [(0usize, 1usize, 0usize, hv), (0, 2, 1, 2 * hv), (0, 2, 0, 2 * hv), (1, 3, 1, 2 * hv), (1, 3, 0, 2 * hv + 5), (1, 1, 0, 2 * hv), (1, 2, 1, 2 * hv), (0, 1, 1, 2 * hv), (0, 3, 0, 2 * hv), (0, 4, 3, hv), (0, 7, 3, 2 * hv), (0, 5, 5, hv), (1, 4, 2, 2 * hv)] {
             if stride < 2 * hv && n - npre > 1 {
                 continue;
             }
             let what = format!("{hk}/{hv}/{s} pre {npre} n {n} spec {spec}");
             let (o, st) = gdn_spec(&mut nv, &g, &qkv[..n * g.w()], &alpha[..n * hv], &beta[..n * hv], npre, spec, stride.max(2 * hv));
             assert_eq!(bits(&o), bits(&o_ref[..n * hv * s]), "{what}: outputs");
-            let kept = n - spec as usize;
+            let kept = n - spec;
             let want = if kept == 0 { &g.state0 } else { &st_ref[kept - 1] };
             assert_eq!(bits(&st), bits(want), "{what}: carried state");
             let (oc, sc) = gdn_spec(&mut cpu, &g, &qkv[..n * g.w()], &alpha[..n * hv], &beta[..n * hv], npre, spec, stride.max(2 * hv));
@@ -321,8 +321,13 @@ fn argmax_picks_the_first_maximum() {
 #[test]
 fn attention_pair_equals_two_single_queries_bitwise() {
     let Some((mut cpu, mut nv)) = backends() else { return };
+    for (nh, nkv, hd) in [(24usize, 4usize, 256usize), (4, 2, 64)] {
+        attention_pair_shape(&mut cpu, &mut nv, nh, nkv, hd);
+    }
+}
+
+fn attention_pair_shape(cpu: &mut CpuBackend, nv: &mut NvBackend, nh: usize, nkv: usize, hd: usize) {
     let mut rng = Rng(16);
-    let (nh, nkv, hd) = (24usize, 4usize, 256usize);
     let max_kv = 9000usize;
     let kd = rng.normals(max_kv * nkv * hd, 1.0);
     let vd = rng.normals(max_kv * nkv * hd, 2.0);
@@ -356,18 +361,18 @@ fn attention_pair_equals_two_single_queries_bitwise() {
     let mut n_kvs: Vec<usize> = vec![2, 3, 8, 9, 10, 31, 32, 33, 34, 63, 64, 65, 66, 100, 257, 1000, 1024, 1025, 2175, 2176, 2177, 2178, 4352, 4353, 5000, 8160, 8161, 8162, 8576, 8577, 8578, 8840, 8841, 9000];
     n_kvs.extend((2700..2760).step_by(7));
     for n_tok in [2usize, 1] {
-        let single = run(&mut nv, &n_kvs, n_tok, false);
-        let pair = run(&mut nv, &n_kvs, n_tok, true);
+        let single = run(nv, &n_kvs, n_tok, false);
+        let pair = run(nv, &n_kvs, n_tok, true);
         for ((n_kv, s), p) in n_kvs.iter().zip(&single).zip(&pair) {
             let (a, b) = (bits(s), bits(p));
             let diff = a.iter().zip(&b).filter(|(x, y)| x != y).count();
-            assert_eq!(diff, 0, "n_tok {n_tok} n_kv {n_kv}: {diff} of {} outputs differ between the decode kernel and one-query launches", a.len());
+            assert_eq!(diff, 0, "{nh}/{nkv}/{hd} n_tok {n_tok} n_kv {n_kv}: {diff} of {} outputs differ between the decode kernel and one-query launches", a.len());
         }
     }
     // the generic implementation (one call per query) against the oracle, a few depths
     let few = [2usize, 33, 700];
-    let c = run(&mut cpu, &few, 2, true);
-    let g = run(&mut nv, &few, 2, true);
+    let c = run(cpu, &few, 2, true);
+    let g = run(nv, &few, 2, true);
     for ((n_kv, c), g) in few.iter().zip(&c).zip(&g) {
         assert_close(&format!("pair vs cpu n_kv {n_kv}"), g, c, 2e-4, 2e-4 * rms(c));
     }

@@ -105,7 +105,7 @@ impl<B: Backend> GpuModel<B> {
                 ig += 1;
                 be.conv_silu_spec(None, q0, View { buf: st, off: g.conv_state.off }, g.conv, hf.cv, w.lag, conv_dim, hp.ssm_d_conv, w.lag)?;
                 let gdn = GdnArgs { qkv: hf.cv, alpha: g0, beta: g0.add_f32(nv), dt_bias: g.dt_bias, a: g.a, state: View { buf: st, off: g.s_state.off }, out: hf.go, n_tok: w.lag, hk: nk, hv: nv, s: dd, eps: hp.f_norm_rms_eps };
-                be.gdn_delta_spec(&GdnSpecArgs { gdn, gate_stride: 2 * nv, pre: None, spec: false })?;
+                be.gdn_delta_spec(&GdnSpecArgs { gdn, gate_stride: 2 * nv, pre: None, spec: 0 })?;
             }
         }
         if two {

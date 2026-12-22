@@ -254,10 +254,11 @@ fn draft_width(args: &Args) -> usize {
     }
 }
 
-/// Tokens drafted per step by the MTP head of a block-quantised model
-/// (`--spec-draft-n-max`, default 3 as llama-server's).
+/// Most tokens drafted per step by the MTP head of a block-quantised model
+/// (`--spec-draft-n-max`, default 8: the chain also stops at a guess the
+/// head is unsure of, see `DECODRS_MTP_GAP`).
 fn kq_draft_width(args: &Args) -> usize {
-    args.spec_draft_n_max.as_deref().and_then(|v| v.parse::<usize>().ok()).unwrap_or(3).clamp(1, decodrs_model::gpu::MAX_LOGIT_ROWS - 1)
+    args.spec_draft_n_max.as_deref().and_then(|v| v.parse::<usize>().ok()).unwrap_or(decodrs_model::gpu::MAX_LOGIT_ROWS - 1).clamp(1, decodrs_model::gpu::MAX_LOGIT_ROWS - 1)
 }
 
 /// Map llama-server's multi-letter single-dash flags to long options clap

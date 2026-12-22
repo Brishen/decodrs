@@ -83,7 +83,7 @@ fn spec(p: &str, n_max: usize) -> MtpSpec<NvBackend> {
 #[test]
 fn mtp_greedy() {
     let Some(p) = fx::model_path("DECODRS_VIGOR27") else { return };
-    let mut m = spec(&p, 3);
+    let mut m = spec(&p, 8);
     let g: Value = serde_json::from_str(include_str!("fixtures/vigor27/greedy_300.json")).unwrap();
     for (name, c) in g["cases"].as_object().unwrap() {
         let prompt = fx::ids(&c["prompt_ids"]);
@@ -94,7 +94,7 @@ fn mtp_greedy() {
         let t_plain = t0.elapsed().as_secs_f64();
         m.reset();
         let t0 = std::time::Instant::now();
-        let (got, drafted, accepted) = generate(&mut m, &prompt, want.len(), 3);
+        let (got, drafted, accepted) = generate(&mut m, &prompt, want.len(), 8);
         let secs = t0.elapsed().as_secs_f64();
         let same_plain = got.iter().zip(&plain).take_while(|(a, b)| a == b).count();
         let same = got.iter().zip(&want).take_while(|(a, b)| a == b).count();
@@ -120,7 +120,7 @@ fn mtp_greedy() {
         assert_eq!(fx::argmax(&a), fx::argmax(&b), "{name}: snapshot / restore");
         m.drop_snapshot(s);
         // and drafting resumes after the restore's first pass
-        let d = m.draft_n(fx::argmax(&b), 3).unwrap();
+        let d = m.draft_n(fx::argmax(&b), 8).unwrap();
         assert!(!d.is_empty(), "{name}: no drafts after a restore");
         m.reject_draft();
     }

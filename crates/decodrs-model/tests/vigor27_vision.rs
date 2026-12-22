@@ -167,7 +167,7 @@ fn image_prompts_mtp() {
     let by_bytes: std::collections::HashMap<Vec<u8>, u32> = (0..tok.n_vocab() as u32).map(|i| (tok.token_bytes(i).to_vec(), i)).collect();
     let mut vis = VisionModel::load(mmproj().unwrap(), NvBackend::new().unwrap()).unwrap();
     let m = decodrs_model::GpuModel::load(&path, NvBackend::new().unwrap(), 4096).unwrap();
-    let mut f = decodrs_model::MtpSpec::new(m, 3).unwrap();
+    let mut f = decodrs_model::MtpSpec::new(m, 8).unwrap();
     let dense = |l: Logits| match l {
         Logits::Dense(v) => v,
         Logits::Sparse(_) => unreachable!(),
@@ -197,7 +197,7 @@ fn image_prompts_mtp() {
             if out.len() == want.len() {
                 break;
             }
-            let drafts = f.draft_n(t, 3).unwrap();
+            let drafts = f.draft_n(t, 8).unwrap();
             if drafts.is_empty() {
                 logits = f.eval(&[t]).unwrap();
                 continue;

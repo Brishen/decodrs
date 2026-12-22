@@ -231,6 +231,15 @@ impl KqHead {
     }
 }
 
+/// Logit lead of a drafted token over the head's runner-up below which the
+/// chain stops (`DECODRS_MTP_GAP`; 0 keeps drafting to the limit).
+const DRAFT_GAP: f32 = 2.0;
+
+fn draft_gap() -> f32 {
+    static G: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *G.get_or_init(|| std::env::var("DECODRS_MTP_GAP").ok().and_then(|v| v.parse().ok()).unwrap_or(DRAFT_GAP))
+}
+
 /// `act = silu(gate) * up` of `n` rows (one launch for a GLU stack).
 fn ffn_act<B: Backend>(be: &mut B, w: &Stack, x: View, act: View, gate: View, n: usize, n_ff: usize) -> DevResult<()> {
     match &w.mat {
@@ -340,8 +349,13 @@ impl<B: Backend> GpuModel<B> {
         let r = (|| -> DevResult<()> {
             let (mut t, mut hsrc) = (token, h);
             for i in 0..n {
-                let d = self.kq_step(t, pos + i, hsrc)?;
+                let (d, sure) = self.kq_step(t, pos + i, hsrc)?;
                 out.push(d);
+                // a guess the head is unsure of ends the chain (the next one
+                // would build on it)
+                if !sure {
+                    break;
+                }
                 t = d;
                 hsrc = self.kq.as_ref().unwrap().sc.hout;
             }
@@ -356,8 +370,9 @@ impl<B: Backend> GpuModel<B> {
 
     /// One row through the head: `token` at position `p` with the hidden
     /// state `h` of the row before it. Writes the head's KV row at `p`,
-    /// leaves `h_nextn` in `sc.hout`; returns the arg-max token.
-    fn kq_step(&mut self, token: u32, p: usize, h: View) -> DevResult<u32> {
+    /// leaves `h_nextn` in `sc.hout`; returns the arg-max token and whether
+    /// it leads the runner-up by at least [`draft_gap`] (no other logit within it).
+    fn kq_step(&mut self, token: u32, p: usize, h: View) -> DevResult<(u32, bool)> {
         let GpuModel { be, hp, gguf, kq, rope, rope_off, output, prof, .. } = self;
         let m = kq.as_ref().expect("caller checked");
         let sc = m.sc;
@@ -390,10 +405,10 @@ impl<B: Backend> GpuModel<B> {
         m.down.apply_add(be, sc.act, sc.x, sc.x, sc.t, 1)?;
         be.norm(NormKind::Rms, sc.x, e, sc.hout, 1, e, Some(m.head_norm), eps)?;
         output.apply(be, sc.hout, sc.logits, 1)?;
-        let d = be.argmax(sc.logits, hp.n_vocab)?;
+        let (d, close) = be.argmax_gap(sc.logits, hp.n_vocab, draft_gap())?;
         if let Some(p) = prof.as_mut() {
             p.add("mtp draft step");
         }
-        Ok(d)
+        Ok((d, !close))
     }
 }

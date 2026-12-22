@@ -49,6 +49,10 @@ impl<B: Backend + Send> MtpSpec<B> {
         &self.m
     }
 
+    pub fn model_mut(&mut self) -> &mut GpuModel<B> {
+        &mut self.m
+    }
+
     /// Close the verification in flight (if any): the accepted guesses are owed.
     fn settle(&mut self) {
         if !self.verifying {

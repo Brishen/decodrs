@@ -98,7 +98,7 @@ once, and `--backend gpu2` uses two cards. Add `--port 8080` (the default) or an
 | Qwen3.5-27B dense, K-quants, drafted by its 0.8B sibling (fastest single request) | 2x 3090 | `DECODRS_PASS_REPLAY=1 decodrs-server -m Gliese-Qwen3.5-27B-Abliterated-Caption.Q5_K_M.gguf -md Gliese-Qwen3.5-0.8B-Abliterated-Caption.Q8_0.gguf -c 32768 --backend gpu2` |
 | the same with image input (vision projector) | 2x 3090 | add `--mmproj Gliese-Qwen3.5-27B-Abliterated-Caption.mmproj-Q8_0.gguf` |
 | Qwen3.5-27B dense, K-quants, 16 requests at once (most throughput) | 2x 3090 | `DECODRS_PASS_REPLAY=1 decodrs-server -m Gliese-Qwen3.5-27B-Abliterated-Caption.Q5_K_M.gguf -c 8192 -np 16 --backend gpu2 --placement replica` |
-| Qwen3.5-27B dense, K-quants, with its own MTP head (e.g. VIGOR-27B Q5_K_M; drafts 3 per step) | 2x 3090 | `DECODRS_PASS_REPLAY=1 decodrs-server -m VIGOR-27B.Q5_K_M.gguf --mmproj VIGOR-27B.mmproj-bf16.gguf -c 32768 --backend gpu2` |
+| Qwen3.5-27B dense, K-quants, with its own MTP head (e.g. VIGOR-27B Q5_K_M; drafts up to 8 per step) | 2x 3090 | `DECODRS_PASS_REPLAY=1 decodrs-server -m VIGOR-27B.Q5_K_M.gguf --mmproj VIGOR-27B.mmproj-bf16.gguf -c 32768 --backend gpu2` |
 | Qwen3.5-27B dense, K-quants, layers and FFNs split, no draft model | 2x 3090 | `DECODRS_PASS_REPLAY=1 decodrs-server -m Gliese-Qwen3.5-27B-Abliterated-Caption.Q5_K_M.gguf -c 32768 --backend gpu2` |
 
 The DFlash2 drafter and the NVFP4 weights are converted from their Hugging Face repositories first
@@ -246,8 +246,8 @@ GGUF file. The change is decodrs against the reference at each prompt size.
 | | | reference: llama.cpp `--spec-type draft-mtp` (3 per step) | 90.4 / 91.4 / 78.3 | | 305 / 1240 / 1632 | |
 | | RTX 3090 | decodrs (`DECODRS_PASS_REPLAY=1`) | 38.0 / 37.5 / 36.2 | -8% / -8% / -10% | 1099 / 1091 / 1071 | +225% / -20% / -47% |
 | | 2x RTX 3090, layers split | decodrs `--backend gpu2` (`DECODRS_PASS_REPLAY=1`) | 44.6 / 43.9 / 42.2 | +9% / +8% / +6% | 1095 / 1869 / 1892 | +224% / +38% / -6% |
-| | RTX 3090 | decodrs + MTP head (3 per step) | 70.0 / 73.7 / 57.8 | -23% / -19% / -26% vs llama.cpp MTP | 1082 / 1091 / 1069 | +255% / -12% / -35% |
-| | 2x RTX 3090, layers split | decodrs `--backend gpu2` + MTP head (3 per step) | 92.2 / 90.7 / 67.6 | +2% / -1% / -14% vs llama.cpp MTP | 1080 / 1846 / 1801 | +254% / +49% / +10% |
+| | RTX 3090 | decodrs + MTP head (up to 8 per step, `DECODRS_PASS_REPLAY=1`) | 89.7 / 89.6 / 66.6 | -1% / -2% / -15% vs llama.cpp MTP | 1087 / 1088 / 1068 | +257% / -12% / -35% |
+| | 2x RTX 3090, layers split | decodrs `--backend gpu2` + MTP head (up to 8 per step, `DECODRS_PASS_REPLAY=1`) | 99.7 / 100.3 / 78.2 | +10% / +10% / 0% vs llama.cpp MTP | 1082 / 1704 / 1761 | +255% / +37% / +8% |
 | Qwen4-35B-A3B (NVFP4) | RTX 3090 | decodrs + DFlash2 (`RadixArk/Qwen4-35B-A3B-NVFP4`, provisional) | 242.3 / 163.3 / 164.7 | +120% / +50% / +54% | 2038 / 3062 / 2907 | +248% / +11% / -13% |
 
 ![Decode and prefill speed per model, decodrs against its reference server](docs/speeds.svg)
@@ -280,12 +280,17 @@ The VIGOR-27B rows (`VIGOR-27B.Q5_K_M.gguf`, prompts of 128 / 2,111 / 8,255 toke
 `--reasoning-effort default`, which renders the template's own "xhigh" system line as llama.cpp
 does) run the same K-quant `qwen35` pass. The file also carries its MTP block (`blk.64`, Q5_K, no
 `nextn.embed_tokens`: it reads the trunk's table). decodrs drafts with it on a block-quantised trunk
-(`gpu/mtp_kq.rs`, `MtpSpec`): up to 3 chained guesses per step (`--spec-draft-n-max`, default 3 as
-llama.cpp's), checked in one pass of the trunk. Drafts accepted on this benchmark: 126 of 219 (llama.cpp:
-127 of 216). The head costs 336 MiB at `-c 16384` (20.4 GiB in all on one card). Gates:
+(`gpu/mtp_kq.rs`, `MtpSpec`): up to 8 chained guesses per step (`--spec-draft-n-max`), the chain
+stopping at a guess whose logit leads the head's runner-up by less than 2 (`DECODRS_MTP_GAP`), checked
+in one pass of the trunk. The verification pass runs its attention two queries at a time
+(`attention_pair`), its recurrent layers in one `gdn_delta_spec` / `conv_silu_spec` launch for any
+number of speculative rows, and K-quant products of more rows than the few-row kernel stages at once
+on the tensor cores; a recorded pass is replayed in graphs of at most 256 launches. With these the
+drafted output equals plain decoding token for token on the reference prompts. Drafts accepted:
+129 of 193 on one card, 127 of 167 on two (llama.cpp, 3 per step: 127 of 216). The head costs 336 MiB at `-c 16384` (20.4 GiB in all on one card). Gates:
 `tests/vigor27_reference.rs` (CPU and one/two-card device passes against llama.cpp: argmax equal on 6 of 6
 prompts, greedy 300 of 300 on chat, code and prose diverging only at reference near-ties),
-`tests/vigor27_draft.rs` (drafted greedy decoding within the same gates, 63-75% of drafts accepted), and
+`tests/vigor27_draft.rs` (drafted greedy decoding within the same gates and equal to plain decoding, 72-76% of drafts accepted), and
 `tests/vigor27_vision.rs` (its BF16 projector, kept 16-bit; image prompts with the classifier prompt in
 `fixtures/vigor27v/system.txt`, plain and drafted).
 

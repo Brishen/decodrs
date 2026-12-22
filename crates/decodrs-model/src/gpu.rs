@@ -97,6 +97,7 @@ pub mod batch;
 mod batch_pass;
 mod batch_seq;
 mod draft;
+mod mtp_kq;
 // multi-sequence serving: the batched decode pass experiment
 pub mod multi;
 mod wide;
@@ -550,6 +551,8 @@ pub struct GpuModel<B: Backend> {
     dec: draft::Decode,
     /// the MTP draft head
     mtp: Option<draft::Mtp>,
+    /// the MTP draft head of a block-quantised trunk
+    kq: Option<mtp_kq::KqHead>,
     /// the wide pass's buffers and bookkeeping (`GpuOptions::wide`)
     wide: Option<wide::Wide>,
     /// every matrix is PTQ1_0 (else block-quantised, and only the general
@@ -918,9 +921,6 @@ impl<B: Backend> GpuModel<B> {
         if !ptq && QFmt::from_ggml(te.ggml_type).is_none() {
             return unsupported(format!("token_embd.weight: type {} (the device forward pass takes PTQ1_0 or a block-quantised format)", decodrs_gguf::type_name(te.ggml_type)));
         }
-        if !ptq && mtp_il.is_some() {
-            return unsupported("an MTP draft head on block-quantised weights".into());
-        }
         // a block-quantised table is read on the host: a few rows per pass
         let (embd, host_embd) = if mtp_il.is_some() || !ptq {
             (None, Some(te.clone()))
@@ -1052,14 +1052,19 @@ impl<B: Backend> GpuModel<B> {
             (None, Some(_)) if te.dims == [e as u64, hp.n_vocab as u64] => ld.stack_q(&["token_embd.weight".to_string()], &[te], e)?,
             _ => ld.stack(&["output.weight".to_string()], e, &[hp.n_vocab])?,
         };
+        // the draft head of a block-quantised trunk: its matrices as they are
+        let kq = match mtp_il {
+            Some(il) if !ptq => Some(mtp_kq::KqHead::load(&mut ld, il, opts.n_ctx)?),
+            _ => None,
+        };
         let mut weights = ld.weights;
         let mtp = match mtp_il {
-            Some(il) => {
+            Some(il) if ptq => {
                 let (m, w) = draft::Mtp::load(&mut be, &g, &hp, il, opts.n_ctx)?;
                 weights += w;
                 Some(m)
             }
-            None => None,
+            _ => None,
         };
         let mut dec = draft::Decode::new(&mut be, &hp).map_err(dev)?;
         // the decode, draft and wide passes are written for PTQ1_0 weights
@@ -1101,6 +1106,7 @@ impl<B: Backend> GpuModel<B> {
             chunk_capacity,
             dec,
             mtp,
+            kq,
             wide,
             ptq,
             spec_state: None,
@@ -1253,7 +1259,21 @@ impl<B: Backend> GpuModel<B> {
     /// tokens are speculative: they are evaluated (and their keys and values
     /// stored) but the recurrent state is left as it is after the others
     /// (their recurrence runs on `spec_state`, which must then be allocated).
+    /// With a block-quantised trunk's draft head, the head's KV rows follow.
     fn forward(&mut self, tokens: &[u32], logit_rows: usize, spec: usize, trace: Option<&mut (dyn FnMut(TraceItem<'_>) + '_)>) -> DevResult<()> {
+        if self.kq.is_none() {
+            return self.forward_trunk(tokens, logit_rows, spec, trace);
+        }
+        let image = self.embd_ready;
+        if image {
+            self.kq_keep_input(tokens.len())?;
+        }
+        let cs = self.cs_override.unwrap_or_else(|| self.rope.at_f32((self.n_past as i64 + self.rope_off) as usize * self.hp.n_rot));
+        self.forward_trunk(tokens, logit_rows, spec, trace)?;
+        self.kq_after_pass(tokens, self.n_past, tokens.len() - spec, cs, image)
+    }
+
+    fn forward_trunk(&mut self, tokens: &[u32], logit_rows: usize, spec: usize, trace: Option<&mut (dyn FnMut(TraceItem<'_>) + '_)>) -> DevResult<()> {
         self.touch_state();
         debug_assert!(logit_rows <= MAX_LOGIT_ROWS.min(tokens.len()) && spec < tokens.len() && (spec == 0 || self.spec_state.is_some()));
         let GpuModel { be, hp, layers, slots: s, prof, embd, host_embd, gguf, embd_fold, rope, out_norm, output, n_past, spec_state, rope_off, cs_override, embd_ready, .. } = self;
@@ -1739,6 +1759,9 @@ impl<B: Backend + Send> Forward for GpuModel<B> {
             m.rows = 0;
             m.ahead = None;
         }
+        if let Some(k) = self.kq.as_mut() {
+            k.forget();
+        }
         self.n_past = 0;
         self.rope_off = 0;
         self.history.clear();
@@ -1793,6 +1816,9 @@ impl<B: Backend + Send> Forward for GpuModel<B> {
         if let Some(m) = self.mtp.as_mut() {
             m.rows = s.tokens.len();
             m.ahead = None;
+        }
+        if let Some(k) = self.kq.as_mut() {
+            k.forget();
         }
         self.n_past = s.tokens.len();
         self.rope_off = s.rope_off;

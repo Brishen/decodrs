@@ -266,6 +266,7 @@ pub mod gpu;
 pub mod hparams;
 pub mod inkling;
 pub mod mtp;
+pub mod mtp_spec;
 pub mod media;
 pub mod ops;
 pub mod pair;
@@ -279,6 +280,7 @@ pub use gpu::{mem_plan, mem_plan_with, GpuModel, GpuOptions, LoadReport, MemPlan
 pub use hparams::{architecture, Hadamard, Hparams, ModelError, ModelHparams};
 pub use inkling::{InklingForward, InklingModel};
 pub use mtp::{CpuMtp, MtpState};
+pub use mtp_spec::MtpSpec;
 pub use media::{MediaForward, MediaTokens};
 pub use pair::DraftPair;
 pub use qwen4::{Qwen4Forward, Qwen4Model};

@@ -224,6 +224,9 @@ const Q6_MATS: [(&str, bool); 6] =
 /// implementation can load.
 pub(super) fn mtp_bytes(g: &GgufFile, hp: &Hparams) -> Option<(usize, usize)> {
     let il = mtp_block(g, hp).ok()??;
+    if g.tensor("token_embd.weight").is_some_and(|t| t.ggml_type != ggml_type::PTQ1_0) {
+        return super::mtp_kq::head_bytes(g, hp, il);
+    }
     let mut fixed = 0usize;
     for (name, split) in Q6_MATS {
         let t = g.tensor(&mtp_name(il, name))?;

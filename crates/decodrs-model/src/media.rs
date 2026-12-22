@@ -106,16 +106,31 @@ impl Registry {
 /// (the forward pass or the multi-sequence passes). Cheap to clone.
 #[derive(Clone)]
 pub struct ImageStore {
-    encoder: Arc<Mutex<Box<dyn ImageEncoder>>>,
+    /// one encoder per device: an image goes to an idle one
+    encoders: Arc<Vec<Mutex<Box<dyn ImageEncoder>>>>,
+    next: Arc<std::sync::atomic::AtomicUsize>,
     reg: Arc<Mutex<Registry>>,
     toks: MediaTokens,
 }
 
 impl ImageStore {
+    /// `encoders`: one or more (e.g. one per device), used side by side;
     /// `keep`: encoded images held at least (more requests at once need more).
-    pub fn new(encoder: Box<dyn ImageEncoder>, toks: MediaTokens, keep: usize) -> Self {
+    pub fn new(encoders: Vec<Box<dyn ImageEncoder>>, toks: MediaTokens, keep: usize) -> Self {
+        assert!(!encoders.is_empty(), "an image store needs an encoder");
         let reg = Registry { tags: HashMap::new(), images: HashMap::new(), recent: VecDeque::new(), next_tag: 0, keep: keep.max(KEEP_IMAGES) };
-        ImageStore { encoder: Arc::new(Mutex::new(encoder)), reg: Arc::new(Mutex::new(reg)), toks }
+        ImageStore { encoders: Arc::new(encoders.into_iter().map(Mutex::new).collect()), next: Default::default(), reg: Arc::new(Mutex::new(reg)), toks }
+    }
+
+    /// Encode on an idle encoder (or, all busy, the next one in turn).
+    fn encode(&self, data: &[u8]) -> Result<ImageEmbd, String> {
+        for e in self.encoders.iter() {
+            if let Ok(mut e) = e.try_lock() {
+                return e.encode_bytes(data);
+            }
+        }
+        let i = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % self.encoders.len();
+        self.encoders[i].lock().unwrap().encode_bytes(data)
     }
 
     pub fn tokens(&self) -> MediaTokens {
@@ -149,7 +164,7 @@ impl ImageStore {
             tag
         };
         // encode without holding the registry: evaluation may read it meanwhile
-        let embd = self.encoder.lock().unwrap().encode_bytes(data)?;
+        let embd = self.encode(data)?;
         if embd.n_tokens() > MAX_IMAGE_TOKENS {
             return Err(format!("image of {} tokens (at most {MAX_IMAGE_TOKENS})", embd.n_tokens()));
         }

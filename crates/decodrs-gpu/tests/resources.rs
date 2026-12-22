@@ -215,6 +215,8 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("gelu", 16, 0),
     // 512 threads: 128 registers is the hard ceiling
     ("attn_full_d72", 104, 18688),
+    // 128 threads: shared memory, not registers, limits the occupancy
+    ("attn_full_tc72", 144, 43264),
     ("silu_mul", 42, 0),
     ("sigmoid_mul", 42, 0),
     ("store_f16", 42, 0),

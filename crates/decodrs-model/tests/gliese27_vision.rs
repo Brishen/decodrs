@@ -192,7 +192,7 @@ fn batch_with_images() {
     let by_bytes: HashMap<Vec<u8>, u32> = (0..tok.n_vocab() as u32).map(|i| (tok.token_bytes(i).to_vec(), i)).collect();
     let one = |s: &str| tok.encode(s, true)[0];
     let toks = MediaTokens { begin: one("<|vision_start|>"), end: one("<|vision_end|>"), pad: one("<|image_pad|>") };
-    let store = ImageStore::new(Box::new(VisionModel::load(mmproj().unwrap(), NvBackend::new().unwrap()).unwrap()), toks, 16);
+    let store = ImageStore::new(vec![Box::new(VisionModel::load(mmproj().unwrap(), NvBackend::new().unwrap()).unwrap())], toks, 16);
     let mut m = GpuModel::load_with(&path, NvBackend::new().unwrap(), GpuOptions { mtp: false, rope_ctx: 4096, ..GpuOptions::new(16) }).unwrap();
     const PR: usize = 256;
     let o = BatchOptions { n_ctx: 4096, page_rows: PR, max_rows: 256, max_seqs: 8, budget_bytes: 0, shared_attention: false };

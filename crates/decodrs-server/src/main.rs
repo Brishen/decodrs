@@ -298,17 +298,27 @@ fn with_media<F: decodrs_model::media::ImageEval + 'static>(f: F, model_path: &s
 fn image_store(model_path: &str, args: &Args) -> Result<Option<decodrs_model::media::ImageStore>, String> {
     let Some(mm) = args.mmproj.as_deref() else { return Ok(None) };
     use decodrs_gpu::nv::{NvBackend, NvOptions};
-    let dev = if args.backend == "gpu2" { decodrs_gpu::nv2::Nv2Options::default().devices[0] } else { NvOptions::default().device };
-    let be = NvBackend::with_options(NvOptions { device: dev, ..NvOptions::default() }).map_err(|e| e.to_string())?;
-    let mut vision = decodrs_model::vision::VisionModel::load(mm, be).map_err(|e| format!("mmproj {mm}: {e}"))?;
-    if let Some(n) = args.image_max_tokens {
-        vision.hparams_mut().max_tokens = n.min(decodrs_model::media::MAX_IMAGE_TOKENS);
+    // an encoder on every card the model uses: images of concurrent
+    // requests are encoded side by side
+    let mut devs: Vec<i32> = if args.backend == "gpu2" { decodrs_gpu::nv2::Nv2Options::default().devices.to_vec() } else { vec![NvOptions::default().device] };
+    // DECODRS_VISION_ENCODERS=1: one encoder only (~1 GB less on the second card)
+    if let Some(n) = std::env::var("DECODRS_VISION_ENCODERS").ok().and_then(|v| v.parse::<usize>().ok()) {
+        devs.truncate(n.max(1));
     }
-    if let Some(n) = args.image_min_tokens {
-        vision.hparams_mut().min_tokens = n;
+    let mut encoders: Vec<decodrs_model::vision::VisionModel<NvBackend>> = Vec::new();
+    for &dev in &devs {
+        let be = NvBackend::with_options(NvOptions { device: dev, ..NvOptions::default() }).map_err(|e| e.to_string())?;
+        let mut vision = decodrs_model::vision::VisionModel::load(mm, be).map_err(|e| format!("mmproj {mm}: {e}"))?;
+        if let Some(n) = args.image_max_tokens {
+            vision.hparams_mut().max_tokens = n.min(decodrs_model::media::MAX_IMAGE_TOKENS);
+        }
+        if let Some(n) = args.image_min_tokens {
+            vision.hparams_mut().min_tokens = n;
+        }
+        encoders.push(vision);
     }
     let g = decodrs_gguf::GgufFile::open(std::path::Path::new(model_path)).map_err(|e| e.to_string())?;
-    let hp = vision.hparams();
+    let hp = encoders[0].hparams().clone();
     if hp.proj_dim != decodrs_model::Hparams::from_gguf(&g).map_err(|e| e.to_string())?.n_embd {
         return Err(format!("mmproj {mm}: projects to width {}, which is not the model's", hp.proj_dim));
     }
@@ -319,12 +329,13 @@ fn image_store(model_path: &str, args: &Args) -> Result<Option<decodrs_model::me
     };
     let toks = decodrs_model::MediaTokens { begin: one("<|vision_start|>")?, end: one("<|vision_end|>")?, pad: one("<|image_pad|>")? };
     eprintln!(
-        "srv    load_model: vision projector {mm}: {} blocks of {}, images of {}..{} tokens ({} px cells)",
+        "srv    load_model: vision projector {mm}: {} blocks of {}, images of {}..{} tokens ({} px cells), an encoder on device(s) {devs:?}",
         hp.n_layer, hp.n_embd, hp.min_tokens, hp.max_tokens, hp.cell()
     );
     // the requests in flight each hold their images
     let keep = 2 * args.parallel.max(1) + 8;
-    Ok(Some(decodrs_model::media::ImageStore::new(Box::new(vision), toks, keep)))
+    let encoders: Vec<Box<dyn decodrs_model::media::ImageEncoder>> = encoders.into_iter().map(|v| Box::new(v) as Box<dyn decodrs_model::media::ImageEncoder>).collect();
+    Ok(Some(decodrs_model::media::ImageStore::new(encoders, toks, keep)))
 }
 
 fn gpu_forward<B>(path: &str, n_ctx: usize, draft: bool, wide: bool, open: impl Fn() -> decodrs_gpu::Result<B>, args: &Args) -> Result<Box<dyn Forward>, String>

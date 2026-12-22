@@ -487,7 +487,13 @@ impl Backend for NvBackend {
         self.enter()?;
         let w = n * n_head * hd;
         let args = [Arg::Ptr(self.ptr_f32(q, w)?), Arg::Ptr(self.ptr_f32(k, w)?), Arg::Ptr(self.ptr_f32(v, w)?), Arg::Ptr(self.ptr_f32(out, w)?), Arg::U32(n as u32), Arg::U32((n_head * hd) as u32), Arg::F32(scale)];
-        self.launch("attn_full_d72", (n.div_ceil(16) as u32, n_head as u32), 512, 0, &args)
+        // the tensor cores (two-part f16 Q, K, V and P, f32 sums),
+        // or DECODRS_VISION_ATTN=f32 for the all-f32 kernel
+        static F32: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *F32.get_or_init(|| std::env::var("DECODRS_VISION_ATTN").is_ok_and(|v| v == "f32")) {
+            return self.launch("attn_full_d72", (n.div_ceil(16) as u32, n_head as u32), 512, 0, &args);
+        }
+        self.launch("attn_full_tc72", (n.div_ceil(64) as u32, n_head as u32), 128, 0, &args)
     }
 
     fn silu_mul(&mut self, gate: View, x: View, y: View, n: usize) -> Result<()> {

@@ -87,6 +87,8 @@ Every option is a command-line flag and a config-file key of the same name (sect
 |---|---|---|
 | `--config FILE` | search path | YAML defaults (section 3). Env `DECODRS_CONFIG`. |
 | `--print-config` | off | Print the effective settings as YAML and exit. |
+| `--model-load-timeout` | `900` | With `models:` (section 3a): seconds a model may take to load. |
+| `--model-idle-timeout` | unset | With `models:` (section 3a): unload the model after this many seconds without requests. |
 | `--log-level` | `normal` | `quiet`: start-up lines and errors only. `normal`: also the per-request timing lines (as before). `debug`: also an access line per request and a note per generation. |
 | `--log-requests` | off | Log request bodies and rendered prompts to stderr (they contain your code). |
 | `--mock`, `--mock-delay-ms` | off, `0` | Fake model, with a per-token delay. |
@@ -118,6 +120,57 @@ the config file, then the built-in default. An unknown key is an error naming th
 value of the wrong type gets the usual option error. Every option, including ones added later, is
 configurable: the file's entries are turned into arguments in front of the real ones before parsing
 (`crates/decodrs-server/src/config.rs`). `--print-config` leaves the API key out.
+
+### 3a. Several models: swapping
+
+A `models:` map in the config file makes the server a router for those models, loaded one at a
+time. Each model runs in a `decodrs-server` of its own on a free loopback port, and the router passes
+requests through to it. Stopping that process is what frees the model's memory, so swapping cannot
+leave a model's memory behind for the next one.
+
+```yaml
+host: 127.0.0.1
+port: 8080
+temp: 0.7              # top-level options apply to every model
+models:
+  vigor:
+    model: /models/VIGOR-27B.Q5_K_M.gguf
+    mmproj: /models/VIGOR-27B.mmproj-bf16.gguf
+    backend: gpu2
+    ctx: 32768
+  qwen4:
+    model: /models/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf
+    backend: gpu2
+    parallel: 8
+  small: /models/qwen3-0.6b-q8_0.gguf   # just a path: the shared options only
+```
+
+Each entry takes any option of a model (section 2). Its own values win over the router's command
+line, which wins over the top-level keys. The router's own settings (`host`, `port`, `api-key`,
+`api-key-file`, `cors-origin`, `rate-limit-rpm`, `max-concurrent-per-key`, `alias`,
+`model-load-timeout`, `model-idle-timeout`) are not valid
+in an entry: the router checks keys and limits itself, and the name of the entry is the model's
+name. The models' servers get no API key, and they listen on loopback only.
+
+- **Choosing a model**: the `model` field of a request (`?model=` for a GET such as `/props`). A
+  name that is not one of the entries gets 404. A request without `model` goes to the loaded model,
+  or loads the default one: `-m NAME` (`-m` with a path that matches no entry adds that GGUF as one
+  more model), else the first entry.
+- **Swapping waits for the requests in flight** (streams included) to finish. Requests that arrive
+  during a load wait for it, up to `--model-load-timeout` (900 s), after which they get 503.
+- `-m` (or a top-level `model:`) is loaded at start-up; without it, nothing is loaded until a
+  request asks for a model.
+- **Automatic unload**: with `--model-idle-timeout SECONDS` (or `model_idle_timeout:` at the top of
+  the file), a model that no request has used for that long is unloaded, freeing the cards for
+  other programs. The timer starts again when a response ends (a long stream is not idle time), and
+  the next request loads the model again.
+- `GET /v1/models` lists every entry with `"status": {"value": "loaded" | "loading" | "unloaded"}`.
+- `POST /models/load {"model": "qwen4"}` loads a model ahead of time; `POST /models/unload
+  {"model": "qwen4"}` (or `{}`: whatever is loaded) frees the cards. Both answer `{"success": true}`.
+- `/metrics` shows the router's request counters, `decodrs_model_loaded{model=...}` and
+  `decodrs_model_loads_total`, `decodrs_model_idle_unloads_total`.
+- When the router stops (Ctrl-C, SIGTERM) it stops the model's server first; if it is killed outright,
+  the model's server notices within half a second and exits.
 
 ## 4. API key, CORS, and per-key limits
 

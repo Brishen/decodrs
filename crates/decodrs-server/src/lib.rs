@@ -5,6 +5,7 @@
 //! Endpoints: `GET /health`, `GET /v1/models`, `GET /props`,
 //! `POST /v1/chat/completions` (stream + non-stream), `POST /tokenize`,
 //! `POST /detokenize`, `POST /apply-template`, `POST /v1/completions` (raw prompt).
+//! [`swap`] serves several models from one address, one loaded at a time.
 
 // Handlers return `Response` as the error type on purpose (early returns).
 #![allow(clippy::result_large_err)]
@@ -16,6 +17,7 @@ pub mod limits;
 pub mod log;
 pub mod metrics;
 pub mod mock;
+pub mod swap;
 
 mod chat;
 mod completions;

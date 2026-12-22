@@ -13,6 +13,11 @@
 //! errors come out of clap itself, and an unknown key is the one error this
 //! module raises (naming the key and the file).
 //!
+//! A few top-level keys are sections, not options ([`SECTIONS`]: `models`,
+//! the router's model list): they are returned as they are in
+//! [`Loaded::sections`], and [`map_args`] turns such a nested map of options
+//! into arguments the same way.
+//!
 //! [`effective_yaml`] is the reverse: the effective settings of a parse as
 //! YAML, for `--print-config`.
 
@@ -20,7 +25,7 @@ use std::path::{Path, PathBuf};
 
 use clap::parser::ValueSource;
 use clap::{ArgMatches, Command};
-use serde_yaml_ng::Value;
+use serde_yaml_ng::{Mapping, Value};
 
 /// Options that make no sense inside the file.
 const NOT_CONFIGURABLE: &[&str] = &["config", "print-config", "help", "version"];
@@ -30,6 +35,10 @@ fn excluded(arg: &clap::Arg) -> bool {
     NOT_CONFIGURABLE.contains(&arg.get_id().as_str().replace('_', "-").as_str())
 }
 
+/// Top-level keys of the file that hold a map of their own rather than an
+/// option value (`models`: the models a router serves, see `decodrs_server::swap`).
+pub const SECTIONS: &[&str] = &["models"];
+
 /// Where the settings came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Loaded {
@@ -37,6 +46,8 @@ pub struct Loaded {
     pub file: Option<PathBuf>,
     /// The argv to hand to clap (program name, synthetic args, real args).
     pub argv: Vec<String>,
+    /// The file's [`SECTIONS`] entries, untouched.
+    pub sections: Mapping,
 }
 
 /// Default search path: `./config.yaml`, then `$XDG_CONFIG_HOME/decodrs/config.yaml`
@@ -73,26 +84,46 @@ pub fn merge_argv_in(cmd: &Command, argv: Vec<String>, search: &[PathBuf]) -> Re
         Some(p) => return Err(format!("config file {} not found", p.display())),
         None => search.iter().find(|p| p.is_file()).cloned(),
     };
-    let Some(path) = file else { return Ok(Loaded { file: None, argv }) };
+    let Some(path) = file else { return Ok(Loaded { file: None, argv, sections: Mapping::new() }) };
     let text = std::fs::read_to_string(&path).map_err(|e| format!("cannot read config file {}: {e}", path.display()))?;
-    let synthetic = synthetic_args(cmd, &first, &text, &path)?;
+    let (synthetic, sections) = synthetic_args(cmd, &first, &text, &path)?;
     let mut out = Vec::with_capacity(argv.len() + synthetic.len());
     let mut it = argv.into_iter();
     out.extend(it.next()); // program name
     out.extend(synthetic);
     out.extend(it);
-    Ok(Loaded { file: Some(path), argv: out })
+    Ok(Loaded { file: Some(path), argv: out, sections })
 }
 
-/// `--key value` arguments for the file entries not already set elsewhere.
-fn synthetic_args(cmd: &Command, first: &ArgMatches, text: &str, path: &Path) -> Result<Vec<String>, String> {
+/// `--key value` arguments for the file entries not already set elsewhere,
+/// and the file's [`SECTIONS`].
+fn synthetic_args(cmd: &Command, first: &ArgMatches, text: &str, path: &Path) -> Result<(Vec<String>, Mapping), String> {
     let at = |msg: String| format!("config file {}: {msg}", path.display());
     let doc: Value = serde_yaml_ng::from_str(text).map_err(|e| at(e.to_string()))?;
-    let map = match doc {
-        Value::Null => return Ok(Vec::new()),
+    let mut map = match doc {
+        Value::Null => return Ok((Vec::new(), Mapping::new())),
         Value::Mapping(m) => m,
         _ => return Err(at("expected a flat map of option: value".into())),
     };
+    let mut sections = Mapping::new();
+    for s in SECTIONS {
+        if let Some(v) = map.remove(*s) {
+            sections.insert(Value::String(s.to_string()), v);
+        }
+    }
+    let mut out = Vec::new();
+    for (id, args) in map_args(cmd, &map, &at)? {
+        if !matches!(first.value_source(&id), Some(ValueSource::CommandLine | ValueSource::EnvVariable)) {
+            out.extend(args);
+        }
+    }
+    Ok((out, sections))
+}
+
+/// The arguments for a map of `option: value` entries (keys are long option
+/// names or aliases, dashes or underscores), each with the id of its option,
+/// in the map's order. `at` decorates error messages with where the map is.
+pub fn map_args(cmd: &Command, map: &Mapping, at: &dyn Fn(String) -> String) -> Result<Vec<(String, Vec<String>)>, String> {
     let mut out = Vec::new();
     for (k, v) in map {
         let Value::String(key) = k else { return Err(at(format!("key {k:?} is not a string"))) };
@@ -103,32 +134,30 @@ fn synthetic_args(cmd: &Command, first: &ArgMatches, text: &str, path: &Path) ->
         let Some(arg) = arg.filter(|a| !excluded(a)) else {
             return Err(at(format!("unknown key '{key}'")));
         };
-        let id = arg.get_id().as_str();
-        if matches!(first.value_source(id), Some(ValueSource::CommandLine | ValueSource::EnvVariable)) {
-            continue;
-        }
         let flag = !arg.get_action().takes_values();
         let flag_name = format!("--{}", arg.get_long().unwrap_or(&name));
+        let mut args = Vec::new();
         match v {
             Value::Null => {}
             Value::Sequence(items) => {
                 for item in items {
-                    out.extend([flag_name.clone(), scalar(&item).ok_or_else(|| at(format!("'{key}': list items must be scalars")))?]);
+                    args.extend([flag_name.clone(), scalar(item).ok_or_else(|| at(format!("'{key}': list items must be scalars")))?]);
                 }
             }
             v => {
-                let s = scalar(&v).ok_or_else(|| at(format!("'{key}': expected a scalar or a list")))?;
+                let s = scalar(v).ok_or_else(|| at(format!("'{key}': expected a scalar or a list")))?;
                 if flag {
                     match s.as_str() {
-                        "true" => out.push(flag_name),
+                        "true" => args.push(flag_name),
                         "false" => {}
                         _ => return Err(at(format!("'{key}': expected true or false, got '{s}'"))),
                     }
                 } else {
-                    out.extend([flag_name, s]);
+                    args.extend([flag_name, s]);
                 }
             }
         }
+        out.push((arg.get_id().as_str().to_string(), args));
     }
     Ok(out)
 }

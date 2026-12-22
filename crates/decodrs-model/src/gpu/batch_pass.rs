@@ -102,21 +102,7 @@ impl<B: Backend> GpuModel<B> {
         // ---- read back
         let ks: Vec<usize> = entries.iter().filter_map(|e| e.logits).collect();
         let lv: View = b.logits.into();
-        let mut rows: Vec<Logits> = if !ks.is_empty() && ks.iter().all(|k| *k > 0 && *k < n_vocab) {
-            let k = *ks.iter().max().unwrap();
-            self.be.top_candidates_rows(lv, n_vocab, k, ks.len()).map_err(|e| e.to_string())?.into_iter().map(Logits::Sparse).collect()
-        } else {
-            let mut v = Vec::new();
-            for (j, k) in ks.iter().enumerate() {
-                let at = lv.add_f32(j * n_vocab);
-                v.push(if *k == 0 || *k >= n_vocab {
-                    Logits::Dense(self.be.download_f32(at, n_vocab).map_err(|e| e.to_string())?)
-                } else {
-                    Logits::Sparse(self.be.top_candidates(at, n_vocab, *k).map_err(|e| e.to_string())?)
-                });
-            }
-            v
-        };
+        let mut rows: Vec<Logits> = self.download_logits_rows(lv, ks.len(), &ks)?;
         self.be.sync().map_err(|e| e.to_string())?;
         for e in entries {
             b.seqs.get_mut(&e.seq).unwrap().pos += e.tokens.len();

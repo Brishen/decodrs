@@ -4,8 +4,11 @@
 //
 // gdn_delta_spec is gdn_delta (kernels/gdn.ptx, same arithmetic in the same
 // order, so a token costs the same bits here as there) with
-//   * p_spec = 1: the last token computes its output but does NOT update M,
-//     so the state written back is the state before it;
+//   * p_spec >= 1: the last p_spec tokens are speculative: the state written
+//     back to p_state is the state after the first (p_ntok - p_spec) tokens
+//     (p_spec = 1 skips the last token's M update; p_spec >= 2 writes M to
+//     p_state right after token p_ntok - p_spec - 1 and keeps updating shared
+//     M for the remaining speculative tokens);
 //   * a pre-roll token: when p_pre_alpha != 0, token 0 takes its gates from
 //     p_pre_alpha / p_pre_beta (one row of hv); the other tokens' gates are
 //     rows of p_alpha / p_beta spaced p_gstride floats apart. This is how an
@@ -90,9 +93,12 @@
     setp.ne.u64 %p, %a, 0;
     mov.u32 %npre, 0;
     selp.b32 %npre, 1, %npre, %p;
-    // tokens whose update is applied to M: all, or all but the last
-    ld.param.u32 %nupd, [p_spec];
-    sub.u32 %nupd, %ntok, %nupd;
+    // tokens whose update is applied to shared M: all when p_spec == 0,
+    // else all except the very last token (whose updated M is never read)
+    ld.param.u32 %t, [p_spec];
+    setp.gt.u32 %p, %t, 0;
+    add.u32 %u, %ntok, -1;
+    selp.b32 %nupd, %u, %ntok, %p;
     mov.u32 %me, %tid.x;
     mov.u32 %h, %ctaid.x;
     rem.u32 %hq, %h, %hk;
@@ -295,11 +301,47 @@ L_p1_done:
 L_p2_done:
     bar.sync 0;                      // k/q/partials are overwritten next token
 
+    // Multi-spec (p_spec > 1): checkpoint shared M to global state right after
+    // the last committed token (tk + 1 == ntok - p_spec).
+    ld.param.u32 %t, [p_spec];
+    setp.le.u32 %p, %t, 1;
+    @%p bra L_no_mid;
+    sub.u32 %u, %ntok, %t;
+    add.u32 %t, %tk, 1;
+    setp.ne.u32 %p, %t, %u;
+    @%p bra L_no_mid;
+    mul.wide.u32 %wbytes, %s, 4;
+    shl.b32 %pm, %me, 2;
+    add.u32 %pm, %pm, %base;
+    add.u32 %u, %s, 1;
+    shl.b32 %u, %u, 2;
+    mov.u64 %a, %st;
+#rep c 0 4
+    setp.le.u32 %p, %s, $(32 * c);
+    @%p bra L_mid_saved;
+#rep b 0 4
+#rep i 0 8
+    ld.shared.f32 %m$(i), [%pm];
+    add.u32 %pm, %pm, %u;
+#endrep
+#rep i 0 8
+    st.global.f32 [%a], %m$(i);
+    add.u64 %a, %a, %wbytes;
+#endrep
+#endrep
+#endrep
+L_mid_saved:
+    bar.sync 0;
+L_no_mid:
+
     add.u32 %tk, %tk, 1;
     setp.lt.u32 %p, %tk, %ntok;
     @%p bra L_tok;
 
-    // ---- state[h] <- M ------------------------------------------------------
+    // ---- state[h] <- M (skipped when p_spec > 1: already checkpointed above) --
+    ld.param.u32 %t, [p_spec];
+    setp.gt.u32 %p, %t, 1;
+    @%p bra L_saved;
     mul.wide.u32 %wbytes, %s, 4;
     shl.b32 %pm, %me, 2;
     add.u32 %pm, %pm, %base;

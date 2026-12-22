@@ -246,6 +246,8 @@ pub(super) struct Mtp {
     /// `ffn_gate` + `ffn_up`
     gate_up: MtpGateUp,
     down: MtpMat,
+    /// second FFN half when split across two devices (`!ptq && be.devices() > 1`)
+    half: Option<Box<super::FfnHalf>>,
     /// `attn_k`, `attn_v`: f16 `[n_embd_kv][n_embd]` each
     k: View,
     v: View,
@@ -324,7 +326,7 @@ impl Mtp {
         let pv = |i: usize| pbuf.at_f32(offs[i]);
 
         // projection matrices: Q6_K packed for PTQ1_0 trunks, or QMat for block-quantised trunks
-        let (eh_e, eh_h, q, o, gate_up, down) = if ptq {
+        let (eh_e, eh_h, q, o, gate_up, down, half) = if ptq {
             let q6_bytes = |name: &str, n_in: usize, n_out: usize| -> Result<&[u8], ModelError> {
                 let t = tensor(g, name)?;
                 if t.dims != [n_in as u64, n_out as u64] {
@@ -363,7 +365,7 @@ impl Mtp {
             let gate_up = MtpGateUp::Q6(q6(&gu, 2 * hp.n_ff, e)?);
             drop(gu);
             let down = MtpMat::Q6(q6(q6_bytes(&n("ffn_down.weight"), hp.n_ff, e)?, e, hp.n_ff)?);
-            (eh_e, eh_h, q, o, gate_up, down)
+            (eh_e, eh_h, q, o, gate_up, down, None)
         } else {
             let q_tensor = |name: &str, n_in: usize, n_out: usize| -> Result<(&TensorInfo, QFmt), ModelError> {
                 let t = tensor(g, name)?;
@@ -403,18 +405,34 @@ impl Mtp {
             let eh_h = MtpMat::Q(be.load_qmat(eh_fmt, &buf_h, e, e, 1, None).map_err(dev)?);
             let q = load_q(be, &mut weights, &n("attn_q.weight"), e, 2 * attn_w)?;
             let o = load_q(be, &mut weights, &n("attn_output.weight"), attn_w, e)?;
-            let (tg, gfmt) = q_tensor(&n("ffn_gate.weight"), e, hp.n_ff)?;
-            let (tu, ufmt) = q_tensor(&n("ffn_up.weight"), e, hp.n_ff)?;
-            let gate_up = if gfmt == ufmt {
-                weights += (tg.nbytes + tu.nbytes) as usize;
-                MtpGateUp::Glu(be.load_qmat_glu(gfmt, g.tensor_bytes(tg), g.tensor_bytes(tu), hp.n_ff, e, 1).map_err(dev)?)
+            let split = if be.devices() > 1 {
+                super::load_ffn_split_raw(be, g, &n("ffn_gate.weight"), &n("ffn_up.weight"), &n("ffn_down.weight"), e, hp.n_ff, |be| {
+                    be.place_hint(hp.n_layer, hp.n_layer + 1)
+                })?
             } else {
-                let wg = load_q(be, &mut weights, &n("ffn_gate.weight"), e, hp.n_ff)?;
-                let wu = load_q(be, &mut weights, &n("ffn_up.weight"), e, hp.n_ff)?;
-                MtpGateUp::Split(wg, wu)
+                None
             };
-            let down = load_q(be, &mut weights, &n("ffn_down.weight"), hp.n_ff, e)?;
-            (eh_e, eh_h, q, o, gate_up, down)
+            let (gate_up, down, half) = match split {
+                Some((glu_a, down_a, hf, bytes)) => {
+                    weights += bytes;
+                    (MtpGateUp::Glu(glu_a), MtpMat::Q(down_a), Some(hf))
+                }
+                None => {
+                    let (tg, gfmt) = q_tensor(&n("ffn_gate.weight"), e, hp.n_ff)?;
+                    let (tu, ufmt) = q_tensor(&n("ffn_up.weight"), e, hp.n_ff)?;
+                    let gate_up = if gfmt == ufmt {
+                        weights += (tg.nbytes + tu.nbytes) as usize;
+                        MtpGateUp::Glu(be.load_qmat_glu(gfmt, g.tensor_bytes(tg), g.tensor_bytes(tu), hp.n_ff, e, 1).map_err(dev)?)
+                    } else {
+                        let wg = load_q(be, &mut weights, &n("ffn_gate.weight"), e, hp.n_ff)?;
+                        let wu = load_q(be, &mut weights, &n("ffn_up.weight"), e, hp.n_ff)?;
+                        MtpGateUp::Split(wg, wu)
+                    };
+                    let down = load_q(be, &mut weights, &n("ffn_down.weight"), hp.n_ff, e)?;
+                    (gate_up, down, None)
+                }
+            };
+            (eh_e, eh_h, q, o, gate_up, down, half)
         };
 
         // attn_k / attn_v: small, any dequantisable type, kept as f16
@@ -459,6 +477,7 @@ impl Mtp {
                 o,
                 gate_up,
                 down,
+                half,
                 k: kvb.into(),
                 v: kvb.at(kv_w * e * 2),
                 k_cache: cache.into(),
@@ -482,6 +501,8 @@ pub(super) struct KSpec {
     pub(super) pending: Vec<u32>,
     /// next row in `slots.logits` to hand out on `accept_draft`
     pub(super) next_row: usize,
+    /// total logit rows written in `slots.logits` by the last verification pass
+    pub(super) logit_rows: usize,
     /// trunk position of the committed `token` of the last verification pass
     /// (row 0 of `hfin`); rows `0..=pre.len()` hold the trunk hidden states
     /// needed to write MTP KV rows for `pre` and the next token
@@ -493,13 +514,14 @@ pub(super) struct KSpec {
 impl KSpec {
     pub(super) fn new<B: Backend>(be: &mut B, hp: &Hparams) -> DevResult<Self> {
         let hfin = be.alloc((MAX_LOGIT_ROWS * hp.n_embd * 4).max(4))?;
-        Ok(KSpec { pre: Vec::new(), pending: Vec::new(), next_row: 0, pass_p0: None, hfin })
+        Ok(KSpec { pre: Vec::new(), pending: Vec::new(), next_row: 0, logit_rows: 0, pass_p0: None, hfin })
     }
 
     pub(super) fn clear(&mut self) {
         self.pre.clear();
         self.pending.clear();
         self.next_row = 0;
+        self.logit_rows = 0;
         self.pass_p0 = None;
     }
 }
@@ -864,23 +886,28 @@ impl<B: Backend> GpuModel<B> {
         m.o.apply_add(r.be, d.ao, x, x, d.h, 1)?;
         r.tick("mtp attn_out")?;
         op!("mtp norm", norm(NormKind::Rms, x, e, d.h, 1, e, Some(m.post_norm), eps));
-        match &m.gate_up {
-            MtpGateUp::Q6(w) => {
-                op!("mtp ffn gate+up", linear_q6k(w, d.h, &[(hp.n_ff, d.gate), (hp.n_ff, d.up)], 1, None));
-                op!("mtp gate", silu_mul(d.gate, d.up, d.up, hp.n_ff));
+        if let (Some(hf), MtpGateUp::Glu(wa), MtpMat::Q(da)) = (&m.half, &m.gate_up, &m.down) {
+            super::ffn_parts(r.be, hf, wa, da, d.h, x, [d.up, d.gate], [d.x, d.xh], 1, e)?;
+            r.tick("mtp ffn (two parts)")?;
+        } else {
+            match &m.gate_up {
+                MtpGateUp::Q6(w) => {
+                    op!("mtp ffn gate+up", linear_q6k(w, d.h, &[(hp.n_ff, d.gate), (hp.n_ff, d.up)], 1, None));
+                    op!("mtp gate", silu_mul(d.gate, d.up, d.up, hp.n_ff));
+                }
+                MtpGateUp::Glu(w) => {
+                    op!("mtp ffn gate+up", linear_q_glu(w, d.h, d.up, 1));
+                }
+                MtpGateUp::Split(wg, wu) => {
+                    wg.apply(r.be, d.h, d.gate, 1)?;
+                    wu.apply(r.be, d.h, d.up, 1)?;
+                    r.tick("mtp ffn gate+up")?;
+                    op!("mtp gate", silu_mul(d.gate, d.up, d.up, hp.n_ff));
+                }
             }
-            MtpGateUp::Glu(w) => {
-                op!("mtp ffn gate+up", linear_q_glu(w, d.h, d.up, 1));
-            }
-            MtpGateUp::Split(wg, wu) => {
-                wg.apply(r.be, d.h, d.gate, 1)?;
-                wu.apply(r.be, d.h, d.up, 1)?;
-                r.tick("mtp ffn gate+up")?;
-                op!("mtp gate", silu_mul(d.gate, d.up, d.up, hp.n_ff));
-            }
+            m.down.apply_add(r.be, d.up, x, x, d.h, 1)?;
+            r.tick("mtp ffn_down")?;
         }
-        m.down.apply_add(r.be, d.up, x, x, d.h, 1)?;
-        r.tick("mtp ffn_down")?;
         r.n = 1;
         let xin = r.norm_fold(x, d.h, d.xh, keep_h, e, m.head_norm, eps, output.fold)?;
         output.apply(r.be, xin, d.logits, 1)?;
@@ -1306,6 +1333,7 @@ impl<B: Backend> GpuModel<B> {
         }
         self.check_snapshots_at(logical_p, &[token]);
         let run = |m: &mut Self| -> DevResult<(Vec<u32>, Vec<f32>)> {
+            m.be.set_pass_replay_paused(false)?;
             let (toks, p_first, h) = {
                 let k = m.kspec.as_ref().unwrap();
                 match k.pass_p0 {
@@ -1325,12 +1353,24 @@ impl<B: Backend> GpuModel<B> {
                 head.rows = logical_p + 1;
                 head.ahead = Some(token);
             }
-            let (v, nv) = (m.dec.logits, m.hp.n_vocab);
-            let first = m.be.argmax(v, nv)?;
+            let v = m.dec.logits;
+            let first = m.argmax_logits(v)?;
             if let Some(p) = m.prof.as_mut() {
                 p.add("mtp argmax");
             }
-            let logits = if want_logits { m.be.download_f32(v, nv)? } else { Vec::new() };
+            let logits = if want_logits {
+                let mut l = vec![0f32; m.hp.n_vocab];
+                match m.output_split_rows() {
+                    Some((ra, _rb)) => {
+                        m.be.download(v, decodrs_gpu::host::f32_bytes_mut(&mut l[..ra]))?;
+                        m.be.download(v.add_f32(ra), decodrs_gpu::host::f32_bytes_mut(&mut l[ra..]))?;
+                    }
+                    None => m.be.download(v, decodrs_gpu::host::f32_bytes_mut(&mut l))?,
+                }
+                l
+            } else {
+                Vec::new()
+            };
             let mut drafts = Vec::with_capacity(n);
             drafts.push(first);
             while drafts.len() < n {
@@ -1340,7 +1380,7 @@ impl<B: Backend> GpuModel<B> {
                 }
                 let (g, h) = (*drafts.last().unwrap(), m.dec.h);
                 m.mtp_rows(&[g], pos, h, &ms, true, drafts.len() + 1 < n)?;
-                drafts.push(m.be.argmax(v, nv)?);
+                drafts.push(m.argmax_logits(v)?);
                 if let Some(p) = m.prof.as_mut() {
                     p.add("mtp argmax");
                 }
@@ -1381,10 +1421,6 @@ impl<B: Backend> GpuModel<B> {
         if logit_rows > self.chunk_capacity {
             return Err(format!("a pass takes 1..={} tokens, not {logit_rows}", self.chunk_capacity));
         }
-        if !drafts.is_empty() && self.spec_state.is_none() {
-            let n = self.hp.conv_state_len() + self.hp.gdn_state_len();
-            self.spec_state = Some(self.be.alloc(n * 4).map_err(|e| e.to_string())?);
-        }
         let logical_p = self.logical_n_past();
         let pre = self.kspec.as_ref().unwrap().pre.clone();
         let nc = pre.len() + 1;
@@ -1424,8 +1460,9 @@ impl<B: Backend> GpuModel<B> {
         ks.pre.clear();
         ks.pending = drafts.to_vec();
         ks.next_row = 1;
+        ks.logit_rows = logit_rows;
         ks.pass_p0 = Some(self.n_past - 1);
-        self.download_logits_at(self.slots.logits, k)
+        self.download_logits_row(self.slots.logits, logit_rows, 0, k)
     }
 
     /// Commit the next pending K-quant draft and return the logits after it.
@@ -1433,7 +1470,7 @@ impl<B: Backend> GpuModel<B> {
         if self.poisoned {
             return Err("a device error interrupted an earlier eval; reset() or restore() first".into());
         }
-        let (draft, row) = {
+        let (draft, row, logit_rows) = {
             let ks = self.kspec.as_mut().expect("caller checked");
             if ks.pending.is_empty() {
                 return Err("no speculative token is pending".into());
@@ -1441,12 +1478,12 @@ impl<B: Backend> GpuModel<B> {
             let d = ks.pending.remove(0);
             let r = ks.next_row;
             ks.next_row += 1;
-            (d, r)
+            (d, r, ks.logit_rows)
         };
         let pos = self.logical_n_past();
         self.check_snapshots_at(pos, &[draft]);
         self.kspec.as_mut().unwrap().pre.push(draft);
-        self.download_logits_at(self.slots.logits.add_f32(row * self.hp.n_vocab), k)
+        self.download_logits_row(self.slots.logits, logit_rows, row, k)
     }
 }
 

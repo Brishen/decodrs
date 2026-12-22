@@ -22,7 +22,10 @@ impl NvBackend {
         let grouped = group <= ATTN_GMAX && !self.attn_ungrouped;
         let (kernel, units, resident, min_keys) = if grouped { ("attention_g", nkv, 4, 32) } else { ("attention", nh, 6, 64) };
         let want = (resident * self.info.sm_count as usize).div_ceil(units * nt);
-        let nsplit = want.clamp(1, (n_kv / min_keys).max(1));
+        let raw = want.clamp(1, (n_kv / min_keys).max(1));
+        // Power-of-two nsplit below `want` avoids changing grid geometry every
+        // 32 keys (which otherwise invalidates CUDA graph pass replay).
+        let nsplit = if raw < want { 1usize << (usize::BITS - 1 - raw.leading_zeros()) } else { raw };
         let klen = n_kv.div_ceil(nsplit).div_ceil(8) * 8;
         (kernel, units, nsplit, klen)
     }
@@ -103,6 +106,28 @@ impl NvBackend {
             return Err(Error::Shape("attention: unaligned f16 cache view".into()));
         }
         if self.attention_mma(a)? {
+            return Ok(());
+        }
+        // Few-token causal attention at longer contexts (where the KV cache
+        // exceeds L2 and is VRAM-bandwidth-bound): pair consecutive queries
+        // through `attention_g2` so each K/V row is read once per pair (2x less
+        // KV bandwidth) without `attention_g`'s shared-memory bank conflict.
+        // At short contexts (< 1024 keys, L2-resident) one `attention_g` launch
+        // is faster than nt/2 paired launches.
+        if nt >= 2 && a.n_kv >= 1024 && nh / nkv <= ATTN_GMAX && !self.attn_ungrouped && !self.attn_pair_off {
+            let mut t = 0;
+            while t < nt {
+                let k = (nt - t).min(2);
+                let sub = AttnArgs {
+                    q: a.q.add_f32(t * nh * hd),
+                    out: a.out.add_f32(t * nh * hd),
+                    n_tok: k,
+                    n_kv: a.n_kv - nt + t + k,
+                    ..*a
+                };
+                self.attention_pair_impl(&sub)?;
+                t += k;
+            }
             return Ok(());
         }
         let pq = self.ptr_f32(a.q, nt * nh * hd)?;

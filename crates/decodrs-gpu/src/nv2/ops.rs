@@ -60,7 +60,10 @@ impl Backend for Nv2Backend {
         for (s, t, d) in self.sources(src, out.len())? {
             let i = self.entry(src.buf)?.inner[d];
             match i {
-                Some(i) => self.nv[d].download(i.at(s), &mut out[s - src.off..t - src.off])?,
+                Some(i) => {
+                    self.nv[d ^ 1].flush_deferred()?;
+                    self.nv[d].download(i.at(s), &mut out[s - src.off..t - src.off])?;
+                }
                 // never touched on any device: still the zeros it was allocated with
                 None => out[s - src.off..t - src.off].fill(0),
             }
@@ -367,6 +370,19 @@ impl Backend for Nv2Backend {
         self.gdn_delta_spec_impl(a)
     }
 
+    fn gdn_delta_keep(&mut self, a: &GdnArgs, n_keep: usize) -> Result<()> {
+        let d = self.pick(a.qkv)?;
+        let g = self.gdn_args(d, a, a.n_tok, a.hv, a.n_tok)?;
+        self.nv[d].gdn_delta_keep(&g, n_keep)
+    }
+
+    fn set_pass_replay_paused(&mut self, paused: bool) -> Result<()> {
+        for nv in &mut self.nv {
+            nv.set_pass_replay_paused(paused)?;
+        }
+        Ok(())
+    }
+
     // ------------------------------- the multi-sequence pass's per-row ops
 
     fn store_f16_rows(&mut self, x: View, dsts: &[View], n: usize) -> Result<()> {
@@ -406,6 +422,9 @@ impl Backend for Nv2Backend {
     fn top_candidates(&mut self, x: View, n: usize, k: usize) -> Result<Vec<(u32, f32)>> {
         let d = self.pick(x)?;
         let x = self.rd(d, x, n * 4)?;
+        // Flush the peer's deferred launches before blocking on device `d` so
+        // concurrent two-card work (such as a split LM head) runs in parallel.
+        self.nv[d ^ 1].flush_deferred()?;
         self.cur = d;
         self.nv[d].top_candidates(x, n, k)
     }
@@ -416,6 +435,7 @@ impl Backend for Nv2Backend {
         }
         let d = self.pick(x)?;
         let x = self.rd(d, x, n * n_rows * 4)?;
+        self.nv[d ^ 1].flush_deferred()?;
         self.cur = d;
         self.nv[d].top_candidates_rows(x, n, k, n_rows)
     }
@@ -423,6 +443,7 @@ impl Backend for Nv2Backend {
     fn argmax(&mut self, x: View, n: usize) -> Result<u32> {
         let d = self.pick(x)?;
         let x = self.rd(d, x, n * 4)?;
+        self.nv[d ^ 1].flush_deferred()?;
         self.cur = d;
         self.nv[d].argmax(x, n)
     }
@@ -433,6 +454,7 @@ impl Backend for Nv2Backend {
         }
         let d = self.pick(x)?;
         let x = self.rd(d, x, n * n_rows * 4)?;
+        self.nv[d ^ 1].flush_deferred()?;
         self.cur = d;
         self.nv[d].argmax_rows(x, n, n_rows)
     }

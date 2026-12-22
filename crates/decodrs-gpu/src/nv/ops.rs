@@ -574,6 +574,15 @@ impl Backend for NvBackend {
         self.gdn_delta_spec_impl(a)
     }
 
+    fn gdn_delta_keep(&mut self, a: &GdnArgs, n_keep: usize) -> Result<()> {
+        self.enter()?;
+        self.gdn_delta_keep_impl(a, n_keep)
+    }
+
+    fn set_pass_replay_paused(&mut self, paused: bool) -> Result<()> {
+        NvBackend::set_pass_replay_paused(self, paused)
+    }
+
     fn load_q6k(&mut self, data: &[u8], rows: usize, cols: usize) -> Result<Q6Mat> {
         self.enter()?;
         self.load_q6k_impl(data, rows, cols)

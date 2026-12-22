@@ -112,6 +112,52 @@ impl NvBackend {
         self.launch("gdn_delta_spec", (hv as u32, 1), s as u32, smem, &args)
     }
 
+    /// Multi-spec `gdn_delta_keep`: runs all `a.n_tok` rows in a single
+    /// `gdn_delta_spec` launch, checkpointing state after `n_keep` rows with
+    /// zero device copies or scratch state buffers.
+    pub(crate) fn gdn_delta_keep_impl(&mut self, a: &crate::GdnArgs, n_keep: usize) -> Result<()> {
+        let (nt, hk, hv, s) = (a.n_tok, a.hk, a.hv, a.s);
+        if n_keep > nt {
+            return Err(Error::Shape("gdn_delta_keep: n_keep exceeds n_tok".into()));
+        }
+        if nt == 0 {
+            return Ok(());
+        }
+        if n_keep == nt {
+            return self.gdn_delta_impl(a);
+        }
+        if !s.is_power_of_two() || !(32..=128).contains(&s) || hk == 0 || hv == 0 {
+            return Err(Error::Shape("gdn_delta_keep: head dim must be 32, 64 or 128".into()));
+        }
+        let w = 2 * hk * s + hv * s;
+        let spec = nt - n_keep;
+        let args = [
+            Arg::Ptr(self.ptr_f32(a.qkv, nt * w)?),
+            Arg::Ptr(self.ptr_f32(a.alpha, nt * hv)?),
+            Arg::Ptr(self.ptr_f32(a.beta, nt * hv)?),
+            Arg::Ptr(self.ptr_f32(a.dt_bias, hv)?),
+            Arg::Ptr(self.ptr_f32(a.a, hv)?),
+            Arg::Ptr(self.ptr_f32(a.state, hv * s * s)?),
+            Arg::Ptr(self.ptr_f32(a.out, nt * hv * s)?),
+            Arg::U32(nt as u32),
+            Arg::U32(hk as u32),
+            Arg::U32(hv as u32),
+            Arg::U32(s as u32),
+            Arg::F32(a.eps),
+            Arg::F32(1.0 / (s as f32).sqrt()),
+            Arg::Ptr(0),
+            Arg::Ptr(0),
+            Arg::U32(hv as u32),
+            Arg::U32(spec as u32),
+        ];
+        let smem = (s * (s + 1) * 4 + 8 * s + 48) as u32;
+        if !self.gdn_spec_smem_set {
+            self.set_max_smem("gdn_delta_spec", (128 * 129 * 4 + 8 * 128 + 48) as u32)?;
+            self.gdn_spec_smem_set = true;
+        }
+        self.launch("gdn_delta_spec", (hv as u32, 1), s as u32, smem, &args)
+    }
+
     pub(crate) fn load_q6k_impl(&mut self, data: &[u8], rows: usize, cols: usize) -> Result<Q6Mat> {
         if cols % q6::QK != 0 || rows == 0 || data.len() != q6::mat_bytes(rows, cols) {
             return Err(Error::Shape(format!("q6_k {}x{}: {} bytes", rows, cols, data.len())));

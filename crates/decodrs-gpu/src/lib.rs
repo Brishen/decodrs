@@ -791,6 +791,50 @@ pub trait Backend {
         r
     }
 
+    /// [`Backend::gdn_delta`] over `a.n_tok` rows, keeping only the state after
+    /// the first `n_keep` tokens (`n_keep <= a.n_tok`); the trailing
+    /// `a.n_tok - n_keep` tokens are speculative and produce their outputs
+    /// without persisting their state updates.
+    fn gdn_delta_keep(&mut self, a: &GdnArgs, n_keep: usize) -> Result<()> {
+        if n_keep > a.n_tok {
+            return Err(Error::Shape("gdn_delta_keep: n_keep exceeds n_tok".into()));
+        }
+        if a.n_tok == 0 {
+            return Ok(());
+        }
+        if n_keep == a.n_tok {
+            return self.gdn_delta(a);
+        }
+        let (hv, s) = (a.hv, a.s);
+        let spec = a.n_tok - n_keep;
+        let w = 2 * a.hk * s + hv * s;
+        if n_keep > 0 {
+            self.gdn_delta(&GdnArgs { n_tok: n_keep, ..*a })?;
+        }
+        let st = self.alloc((hv * s * s * 4).max(4))?;
+        let r = (|| {
+            self.copy(a.state, st.into(), hv * s * s * 4)?;
+            self.gdn_delta(&GdnArgs {
+                qkv: a.qkv.add_f32(n_keep * w),
+                alpha: a.alpha.add_f32(n_keep * hv),
+                beta: a.beta.add_f32(n_keep * hv),
+                state: st.into(),
+                out: a.out.add_f32(n_keep * hv * s),
+                n_tok: spec,
+                ..*a
+            })
+        })();
+        self.free(st)?;
+        r
+    }
+
+    /// Pause (`true`) or resume (`false`) recorded-pass CUDA graph replay for
+    /// large compute-bound passes (e.g. prefill chunks) where graphs add
+    /// instantiation overhead without helping. No-op on backends without replay.
+    fn set_pass_replay_paused(&mut self, _paused: bool) -> Result<()> {
+        Ok(())
+    }
+
     /// Take a `Q6_K` matrix exactly as stored in the GGUF: `rows` rows of
     /// `cols/256` 210-byte blocks (see [`q6`]).
     fn load_q6k(&mut self, data: &[u8], rows: usize, cols: usize) -> Result<Q6Mat> {

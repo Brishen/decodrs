@@ -110,17 +110,19 @@ impl NvBackend {
     /// The kernel family for a call of `rows` rows on a matrix of `m_rows`
     /// x `m_cols` in format `fmt`.
     pub(crate) fn q_kind(&self, fmt: QFmt, m_rows: usize, m_cols: usize, experts: bool, rows: usize) -> QKernels {
+        static KQ_MMA_MIN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let kq_min = *KQ_MMA_MIN.get_or_init(|| std::env::var("DECODRS_Q_MMA_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(5));
         let min_rows = match (experts, fmt) {
             (true, _) => MMA_MIN_ROWS_EXPERTS,
             (false, QFmt::Q8_0 | QFmt::Nvfp4) => MMA_MIN_ROWS,
             // the qwen4exp formats: the few-row kernel's per-pair cost grows
             // with the decode, so a matrix with enough 64-row blocks to fill
             // the card takes the tensor cores from fewer rows (bench -- qw)
-            (false, _) if m_rows >= 8192 => 8,
+            (false, _) if m_rows >= 8192 => kq_min,
             // a large square-ish matrix (Qwen3.5-27B's 5120-row products with
             // 5120+ columns): the few-row kernel's time doubles from 4 to 8
             // rows, the tensor cores' barely moves (bench -- qw --only 27b/)
-            (false, _) if m_rows >= 4096 && m_cols >= 4096 => 8,
+            (false, _) if m_rows >= 4096 && m_cols >= 4096 => kq_min,
             (false, _) if m_rows >= 6144 => 12,
             (false, _) => MMA_MIN_ROWS,
         };
@@ -128,7 +130,7 @@ impl NvBackend {
             QKernels::Auto if rows >= min_rows => QKernels::Mma,
             // a matrix with enough 64-row blocks to fill the card several
             // times over (the output head) pays from 8 rows
-            QKernels::Auto if !experts && rows >= 8 && m_rows >= MMA_MANY_MATRIX_ROWS => QKernels::Mma,
+            QKernels::Auto if !experts && rows >= kq_min && m_rows >= MMA_MANY_MATRIX_ROWS => QKernels::Mma,
             QKernels::Auto => QKernels::Mv,
             k => k,
         }

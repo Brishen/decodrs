@@ -28,8 +28,21 @@ impl NvBackend {
             if ops.len() > 1 && self.mix_fits(ops, n_rows) {
                 return self.q_many_launch(ops, &[], n_rows, true);
             }
+            // When every op shares the same input activation `x` and width `cols`
+            // (e.g. QKV+gate+alpha+beta or Q+K+V at n_rows >= 8 / prefill), round
+            // `x` to int8 once instead of launching `q8_act` per matrix.
+            let shared_x = ops.len() > 1
+                && n_rows > super::qmat::MV_FUSED_MAX
+                && ops.iter().all(|o| o.w.n_mat == 1 && o.x == ops[0].x && o.w.cols == ops[0].w.cols);
+            let act = if shared_x { Some(self.q_act(ops[0].x, n_rows, ops[0].w.cols)?) } else { None };
             for o in ops {
-                self.linear_q_impl(&o.w, o.x, o.y, n_rows)?;
+                if let Some(a) = act {
+                    let py = self.ptr_f32(o.y, n_rows * o.w.rows)?;
+                    let pairs = super::qmat::Pairs { ids: 0, n: n_rows, xdiv: 1, rows: n_rows, epi: super::qmat::Epi::None, gin: false, act: Some(a) };
+                    self.q_run(&o.w, o.x, n_rows, &pairs, py)?;
+                } else {
+                    self.linear_q_impl(&o.w, o.x, o.y, n_rows)?;
+                }
             }
             return Ok(());
         }

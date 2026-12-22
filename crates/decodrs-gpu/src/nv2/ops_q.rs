@@ -46,11 +46,19 @@ impl Nv2Backend {
             let y = self.wr(d, o.y, n_rows * o.w.rows * 4)?;
             on[d].push(QLinear { w: wi, x, y });
         }
+        let both = !on[0].is_empty() && !on[1].is_empty();
         for d in 0..2 {
             if !on[d].is_empty() {
                 self.cur = d;
                 self.nv[d].linear_q_many(&on[d], n_rows)?;
             }
+        }
+        // When work was queued on both devices (e.g. a row-split LM head),
+        // flush any deferred pass-replay queues now so both GPUs execute
+        // concurrently instead of the second waiting until the first syncs.
+        if both {
+            self.nv[0].flush_deferred()?;
+            self.nv[1].flush_deferred()?;
         }
         Ok(())
     }

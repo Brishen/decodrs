@@ -94,6 +94,20 @@ fn q4_k(b: &mut Builder, name: &str, n_in: usize, n_out: usize, rng: &mut Rng) {
     raw(b, name, n_in, n_out, 12, data);
 }
 
+fn q5_k(b: &mut Builder, name: &str, n_in: usize, n_out: usize, rng: &mut Rng) {
+    assert_eq!(n_in % 256, 0);
+    let mut data = Vec::new();
+    for _ in 0..n_in / 256 * n_out {
+        // d (f16), dmin (f16), scales (12 B), qh (32 B), qs (128 B) = 176 B
+        data.extend_from_slice(&f16(0.002 * (0.5 + rng.uniform().abs())));
+        data.extend_from_slice(&f16(0.001 * (0.5 + rng.uniform().abs())));
+        for _ in 0..172 {
+            data.push(rng.next() as u8);
+        }
+    }
+    raw(b, name, n_in, n_out, 13, data);
+}
+
 /// A folded ternary trunk (latent embedding, grouped ssm_out, stacked BF16-like
 /// alpha/beta as F32) plus a draft block.
 fn model(seed: u64) -> TempModel {
@@ -745,5 +759,221 @@ fn wide_passes_equal_one_token_passes_bitwise() {
             let twin = || Nv2Backend::with_options(Nv2Options { replicate: true, ..Default::default() }).unwrap();
             wide_equals_plain(&twin, "nv2 backend, replicated weights");
         }
+    });
+}
+
+/// A block-quantised (Q5_K / Q6_K) trunk with an MTP block sharing
+/// `token_embd.weight` (matching Qwen3.5 / VIGOR-27B Q5_K_M layout).
+fn kquant_model(seed: u64) -> TempModel {
+    let mut rng = Rng(seed);
+    let mut b = Builder::default();
+    let u = |b: &mut Builder, k: &str, v: usize| b.kv(&format!("qwen35.{k}"), Kv::U32(v as u32));
+    b.kv("general.architecture", Kv::Str("qwen35".into()));
+    u(&mut b, "block_count", N_LAYER + 1);
+    u(&mut b, "nextn_predict_layers", 1);
+    u(&mut b, "context_length", 4096);
+    u(&mut b, "embedding_length", E);
+    u(&mut b, "feed_forward_length", FF);
+    u(&mut b, "attention.head_count", NH);
+    u(&mut b, "attention.head_count_kv", NKV);
+    u(&mut b, "attention.key_length", HD);
+    u(&mut b, "attention.value_length", HD);
+    u(&mut b, "rope.dimension_count", 16);
+    u(&mut b, "ssm.conv_kernel", 4);
+    u(&mut b, "ssm.state_size", GD);
+    u(&mut b, "ssm.group_count", GNK);
+    u(&mut b, "ssm.time_step_rank", GNV);
+    u(&mut b, "ssm.inner_size", VALUE);
+    u(&mut b, "full_attention_interval", 4);
+    b.kv("qwen35.rope.dimension_sections", Kv::I32Arr(vec![3, 3, 2, 0]));
+    b.kv("qwen35.rope.freq_base", Kv::F32(10000.0));
+    b.kv("qwen35.attention.layer_norm_rms_epsilon", Kv::F32(1e-6));
+    b.kv("tokenizer.ggml.add_bos_token", Kv::Bool(false));
+
+    let gain = |rng: &mut Rng, n: usize| -> Vec<f32> { (0..n).map(|_| 1.0 + 0.3 * rng.uniform()).collect() };
+    q5_k(&mut b, "token_embd.weight", E, VOCAB, &mut rng);
+    q6k(&mut b, "output.weight", E, VOCAB, &mut rng);
+    b.f32_tensor("output_norm.weight", &[E], &gain(&mut rng, E));
+    for il in 0..N_LAYER {
+        let n = |s: &str| format!("blk.{il}.{s}");
+        if (il + 1) % 4 == 0 {
+            q5_k(&mut b, &n("attn_q.weight"), E, 2 * ATTN_W, &mut rng);
+            q5_k(&mut b, &n("attn_k.weight"), E, KV_W, &mut rng);
+            q6k(&mut b, &n("attn_v.weight"), E, KV_W, &mut rng);
+            q5_k(&mut b, &n("attn_output.weight"), ATTN_W, E, &mut rng);
+            b.f32_tensor(&n("attn_q_norm.weight"), &[HD], &gain(&mut rng, HD));
+            b.f32_tensor(&n("attn_k_norm.weight"), &[HD], &gain(&mut rng, HD));
+        } else {
+            q5_k(&mut b, &n("attn_qkv.weight"), E, CONV, &mut rng);
+            q5_k(&mut b, &n("attn_gate.weight"), E, VALUE, &mut rng);
+            q5_k(&mut b, &n("ssm_out.weight"), VALUE, E, &mut rng);
+            q5_k(&mut b, &n("ssm_alpha.weight"), E, GNV, &mut rng);
+            q5_k(&mut b, &n("ssm_beta.weight"), E, GNV, &mut rng);
+            b.f32_tensor(&n("ssm_conv1d.weight"), &[4, CONV], &rng.vec(4 * CONV, 0.7));
+            b.f32_tensor(&n("ssm_dt.bias"), &[GNV], &rng.vec(GNV, 1.0));
+            let a: Vec<f32> = (0..GNV).map(|_| -(0.2 + rng.uniform().abs())).collect();
+            b.f32_tensor(&n("ssm_a"), &[GNV], &a);
+            b.f32_tensor(&n("ssm_norm.weight"), &[GD], &gain(&mut rng, GD));
+        }
+        q5_k(&mut b, &n("ffn_gate.weight"), E, FF, &mut rng);
+        q5_k(&mut b, &n("ffn_up.weight"), E, FF, &mut rng);
+        q6k(&mut b, &n("ffn_down.weight"), FF, E, &mut rng);
+        b.f32_tensor(&n("attn_norm.weight"), &[E], &gain(&mut rng, E));
+        b.f32_tensor(&n("post_attention_norm.weight"), &[E], &gain(&mut rng, E));
+    }
+    // ---- the MTP draft block (no nextn.embed_tokens: shares token_embd.weight)
+    let n = |s: &str| format!("blk.{N_LAYER}.{s}");
+    q5_k(&mut b, &n("nextn.eh_proj.weight"), 2 * E, E, &mut rng);
+    q5_k(&mut b, &n("attn_q.weight"), E, 2 * ATTN_W, &mut rng);
+    q5_k(&mut b, &n("attn_output.weight"), ATTN_W, E, &mut rng);
+    q5_k(&mut b, &n("ffn_gate.weight"), E, FF, &mut rng);
+    q5_k(&mut b, &n("ffn_up.weight"), E, FF, &mut rng);
+    q6k(&mut b, &n("ffn_down.weight"), FF, E, &mut rng);
+    q5_k(&mut b, &n("attn_k.weight"), E, KV_W, &mut rng);
+    q6k(&mut b, &n("attn_v.weight"), E, KV_W, &mut rng);
+    for s in ["attn_norm.weight", "post_attention_norm.weight", "nextn.enorm.weight", "nextn.hnorm.weight", "nextn.shared_head_norm.weight"] {
+        b.f32_tensor(&n(s), &[E], &gain(&mut rng, E));
+    }
+    b.f32_tensor(&n("attn_q_norm.weight"), &[HD], &gain(&mut rng, HD));
+    b.f32_tensor(&n("attn_k_norm.weight"), &[HD], &gain(&mut rng, HD));
+    TempModel(b.write(&format!("kquant-draft-{seed}")))
+}
+
+#[test]
+fn kquant_mtp_matches_cpu_reference() {
+    use decodrs_api::Forward;
+    let file = kquant_model(41);
+    let cpu = CpuModel::load(&file.0).unwrap();
+    let head = CpuMtp::load(&cpu).unwrap().expect("kquant draft head");
+    let mut cst = cpu.new_state();
+    let mut mst = MtpState::default();
+    let mut gm = GpuModel::load_with(&file.0, CpuBackend::new(), GpuOptions { chunk: 8, ..GpuOptions::new(64) }).unwrap();
+    assert!(!gm.is_ptq());
+    assert!(gm.has_draft_head());
+    assert_eq!(Forward::max_drafts(&gm), decodrs_model::gpu::MAX_LOGIT_ROWS - 1);
+
+    // Prefill a chunk then compare MTP draft logits step-by-step against CpuMtp
+    let prompt = toks(6, 410);
+    let mut h_prev = vec![0f32; E];
+    let mut cpu_h = Vec::new();
+    cpu.eval_traced(&mut cst, &prompt, &mut |it| {
+        if it.layer.is_none() && it.name == "result_norm" {
+            cpu_h = it.data.to_vec();
+        }
+    });
+    let mut prev_all = Vec::with_capacity(prompt.len() * E);
+    prev_all.extend_from_slice(&h_prev);
+    prev_all.extend_from_slice(&cpu_h[..(prompt.len() - 1) * E]);
+    head.eval(&cpu, &mut mst, &prompt, &prev_all, false);
+    h_prev.copy_from_slice(&cpu_h[(prompt.len() - 1) * E..]);
+
+    Forward::eval(&mut gm, &prompt).unwrap();
+    let steps = toks(5, 411);
+    for &t in &steps {
+        let cpu_logits = head.eval(&cpu, &mut mst, &[t], &h_prev, true).unwrap();
+        let cpu_draft = argmax(&cpu_logits);
+        let (gpu_draft, gpu_logits) = gm.draft_with_logits(t).unwrap().expect("draft");
+        let max_diff = cpu_logits.iter().zip(&gpu_logits).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_diff < 5e-2, "kquant MTP logits max_diff {max_diff} (cpu_draft {cpu_draft}, gpu_draft {gpu_draft})");
+        assert_eq!(gpu_draft, cpu_draft, "kquant MTP draft token mismatch");
+        cpu.eval_traced(&mut cst, &[t], &mut |it| {
+            if it.layer.is_none() && it.name == "result_norm" {
+                h_prev = it.data.to_vec();
+            }
+        });
+        Forward::eval(&mut gm, &[t]).unwrap();
+    }
+}
+
+fn kspec_equals_plain<B: Backend + Send>(mk: &dyn Fn() -> B, what: &str, tol: f32) {
+    use decodrs_api::Forward;
+    let file = kquant_model(42);
+    let mut a = GpuModel::load_with(&file.0, mk(), GpuOptions { chunk: 16, ..GpuOptions::new(96) }).unwrap();
+    let mut b = GpuModel::load_with(&file.0, mk(), GpuOptions { chunk: 16, mtp: false, ..GpuOptions::new(96) }).unwrap();
+    assert_eq!(Forward::max_drafts(&a), decodrs_model::gpu::MAX_LOGIT_ROWS - 1, "{what}");
+    assert_eq!(Forward::max_drafts(&b), 0, "{what}");
+    let dense = |l: Logits| match l {
+        Logits::Dense(v) => v,
+        Logits::Sparse(_) => panic!("asked for every logit"),
+    };
+    let check = |got: &[f32], want: &[f32], msg: &str| {
+        if tol == 0.0 {
+            assert_eq!(bits(got), bits(want), "{msg}");
+        } else {
+            let d = got.iter().zip(want).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+            assert!(d <= tol, "{msg}: max diff {d} > {tol}");
+            assert_eq!(argmax(got), argmax(want), "{msg}: argmax mismatch");
+        }
+    };
+    let mut hist = [0usize; 5];
+    for (case, n_prefix) in [(0u64, 0usize), (1, 3), (2, 13)] {
+        let prefix = toks(n_prefix, 240 + case);
+        let seq = toks(55, 250 + case);
+        let want = plain_logits(&mut b, &prefix, &seq);
+        Go::reset(&mut a);
+        if !prefix.is_empty() {
+            Go::eval(&mut a, &prefix);
+        }
+        let mut rng = Rng(260 + case);
+        let mut i = 0;
+        let mut snap = None;
+        while i + 5 < seq.len() {
+            let roll = rng.next() % 12;
+            if roll == 0 {
+                let l = Go::eval(&mut a, &[seq[i]]);
+                check(&l, &want[i], &format!("{what} case {case}: plain step at {i}"));
+                i += 1;
+                continue;
+            }
+            if roll == 1 {
+                let l = Go::eval_draft(&mut a, seq[i], seq[i + 1]);
+                check(&l, &want[i], &format!("{what} case {case}: 1-draft pass at {i}"));
+                check(&Go::accept(&mut a), &want[i + 1], &format!("{what} case {case}: 1-draft accept at {i}"));
+                i += 2;
+                continue;
+            }
+            if roll == 2 && snap.is_none() {
+                snap = Some((Go::snapshot(&mut a), i));
+            }
+            let n = 1 + (rng.next() % 4) as usize;
+            let got = Forward::draft_n(&mut a, seq[i], n).unwrap();
+            assert_eq!(got.len(), n, "{what} case {case}: drafts at {i}");
+            let k = (rng.next() % (n as u32 + 1)) as usize;
+            let chain: Vec<u32> = (0..n).map(|j| if j < k { seq[i + 1 + j] } else { (seq[i + 1 + j] + 1) % VOCAB as u32 }).collect();
+            let l = dense(Forward::eval_drafts_k(&mut a, seq[i], &chain, 0).unwrap());
+            check(&l, &want[i], &format!("{what} case {case}: kspec token at {i} ({n} drafts)"));
+            for j in 0..k {
+                let l = dense(Forward::accept_draft_k(&mut a, 0).unwrap());
+                check(&l, &want[i + 1 + j], &format!("{what} case {case}: kspec accept {j}/{n} at {i}"));
+            }
+            if k < n && roll % 2 == 0 {
+                Go::reject(&mut a);
+            }
+            hist[k] += 1;
+            i += 1 + k;
+            assert_eq!(Go::n_past(&a), n_prefix + i);
+        }
+        while i < seq.len() {
+            let l = Go::eval(&mut a, &[seq[i]]);
+            check(&l, &want[i], &format!("{what} case {case}: plain tail at {i}"));
+            i += 1;
+        }
+        if let Some((id, at)) = snap {
+            if Go::restore(&mut a, id).is_ok() {
+                let l = Go::eval(&mut a, &[seq[at]]);
+                check(&l, &want[at], &format!("{what} case {case}: after restore at {at}"));
+            }
+            Forward::drop_snapshot(&mut a, id);
+        }
+    }
+    assert!(hist.iter().all(|h| *h >= 2), "{what}: accepted counts {hist:?}");
+}
+
+#[test]
+fn kquant_mtp_speculative_equals_plain() {
+    each_backend_typed(&mut |what, be| match be {
+        Be::Cpu => kspec_equals_plain(&CpuBackend::new, what, 0.0),
+        Be::Nv => kspec_equals_plain(&|| NvBackend::new().unwrap(), what, 2e-2),
+        Be::Nv2 => kspec_equals_plain(&|| Nv2Backend::new().unwrap(), what, 2e-2),
     });
 }

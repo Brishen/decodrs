@@ -556,6 +556,8 @@ pub struct GpuModel<B: Backend> {
     /// one layer's conv window and delta-net state, for the speculative rows
     /// of [`GpuModel::eval_spec`] (allocated on first use)
     spec_state: Option<Buf>,
+    /// speculative decoding state for block-quantised models with an MTP head
+    kspec: Option<draft::KSpec>,
 }
 
 /// Most logit rows one pass returns ([`GpuModel::eval_spec`]: the token and
@@ -902,9 +904,6 @@ impl<B: Backend> GpuModel<B> {
         if !ptq && QFmt::from_ggml(te.ggml_type).is_none() {
             return unsupported(format!("token_embd.weight: type {} (the device forward pass takes PTQ1_0 or a block-quantised format)", decodrs_gguf::type_name(te.ggml_type)));
         }
-        if !ptq && mtp_il.is_some() {
-            return unsupported("an MTP draft head on block-quantised weights".into());
-        }
         // a block-quantised table is read on the host: a few rows per pass
         let (embd, host_embd) = if mtp_il.is_some() || !ptq {
             (None, Some(te.clone()))
@@ -1037,18 +1036,20 @@ impl<B: Backend> GpuModel<B> {
             _ => ld.stack(&["output.weight".to_string()], e, &[hp.n_vocab])?,
         };
         let mut weights = ld.weights;
+        // the legacy decode and wide passes are written for PTQ1_0 weights;
+        // block-quantised trunks with an MTP head use the general pass (`KSpec`).
+        let ptq = ptq && output.is_ptq() && layers.iter().all(|l| l.is_ptq());
         let mtp = match mtp_il {
             Some(il) => {
-                let (m, w) = draft::Mtp::load(&mut be, &g, &hp, il, opts.n_ctx)?;
+                let (m, w) = draft::Mtp::load(&mut be, &g, &hp, il, opts.n_ctx, ptq)?;
                 weights += w;
                 Some(m)
             }
             None => None,
         };
         let mut dec = draft::Decode::new(&mut be, &hp).map_err(dev)?;
-        // the decode, draft and wide passes are written for PTQ1_0 weights
-        let ptq = ptq && output.is_ptq() && layers.iter().all(|l| l.is_ptq());
         dec.enabled = ptq;
+        let kspec = if !ptq && mtp.is_some() { Some(draft::KSpec::new(&mut be, &hp).map_err(dev)?) } else { None };
         // the wide pass writes both gates of a token with one launch
         let stacked = layers.iter().all(|l| match &l.mixer {
             Mixer::Gdn(g) => g.alpha_beta_stacked,
@@ -1088,6 +1089,7 @@ impl<B: Backend> GpuModel<B> {
             wide,
             ptq,
             spec_state: None,
+            kspec,
         })
     }
 
@@ -1182,8 +1184,8 @@ impl<B: Backend> GpuModel<B> {
         if self.poisoned {
             return Err("a device error interrupted an earlier eval; reset() or restore() first".into());
         }
-        if self.n_past + tokens.len() > self.opts.n_ctx {
-            return Err(format!("context overflow: {} tokens at position {} exceed n_ctx {}", tokens.len(), self.n_past, self.opts.n_ctx));
+        if self.logical_n_past() + tokens.len() > self.opts.n_ctx {
+            return Err(format!("context overflow: {} tokens at position {} exceed n_ctx {}", tokens.len(), self.logical_n_past(), self.opts.n_ctx));
         }
         if let Some(bad) = tokens.iter().find(|t| **t as usize >= self.hp.n_vocab) {
             return Err(format!("token id {bad} out of range (n_vocab {})", self.hp.n_vocab));
@@ -1212,18 +1214,19 @@ impl<B: Backend> GpuModel<B> {
             self.n_past += chunk.len();
             self.history.extend_from_slice(chunk);
         }
-        let mut logits = vec![0f32; self.hp.n_vocab];
-        if let Err(e) = self.be.download(self.slots.logits, decodrs_gpu::host::f32_bytes_mut(&mut logits)) {
-            self.poisoned = true;
-            return Err(e.to_string());
-        }
-        if let Some(p) = self.prof.as_mut() {
-            p.add("download logits");
-        }
         if let Some(tr) = trace {
+            let mut logits = vec![0f32; self.hp.n_vocab];
+            if let Err(e) = self.be.download(self.slots.logits, decodrs_gpu::host::f32_bytes_mut(&mut logits)) {
+                self.poisoned = true;
+                return Err(e.to_string());
+            }
+            if let Some(p) = self.prof.as_mut() {
+                p.add("download logits");
+            }
             tr(TraceItem { layer: None, name: "result_output", n_tokens: 1, data: &logits });
+            return Ok(Logits::Dense(logits));
         }
-        Ok(Logits::Dense(logits))
+        self.download_logits_at(self.slots.logits, k)
     }
 
     /// One pass of `tokens.len() <= chunk` tokens at positions `n_past..`.
@@ -1237,7 +1240,7 @@ impl<B: Backend> GpuModel<B> {
     fn forward(&mut self, tokens: &[u32], logit_rows: usize, spec: usize, trace: Option<&mut (dyn FnMut(TraceItem<'_>) + '_)>) -> DevResult<()> {
         self.touch_state();
         debug_assert!(logit_rows <= MAX_LOGIT_ROWS.min(tokens.len()) && spec < tokens.len() && (spec == 0 || self.spec_state.is_some()));
-        let GpuModel { be, hp, layers, slots: s, prof, embd, host_embd, gguf, embd_fold, rope, out_norm, output, n_past, spec_state, .. } = self;
+        let GpuModel { be, hp, layers, slots: s, prof, embd, host_embd, gguf, embd_fold, rope, out_norm, output, n_past, spec_state, mtp, .. } = self;
         let nc = tokens.len() - spec;
         let n = tokens.len();
         let p0 = *n_past;
@@ -1437,7 +1440,7 @@ impl<B: Backend> GpuModel<B> {
             let xin = if r.trace.is_some() {
                 r.fold(output.fold, s.h.add_f32(last), s.xh, e)?
             } else {
-                r.norm_fold(s.x.add_f32(last), s.h, s.xh, false, e, *out_norm, eps, output.fold)?
+                r.norm_fold(s.x.add_f32(last), s.h, s.xh, mtp.is_some(), e, *out_norm, eps, output.fold)?
             };
             r.n = r_n;
             output.apply(r.be, xin, s.logits, logit_rows)?;
@@ -1457,8 +1460,8 @@ impl<B: Backend> GpuModel<B> {
         if self.poisoned {
             return Err("a device error interrupted an earlier eval; reset() or restore() first".into());
         }
-        if self.n_past + tokens.len() > self.opts.n_ctx {
-            return Err(format!("context overflow: {} tokens at position {} exceed n_ctx {}", tokens.len(), self.n_past, self.opts.n_ctx));
+        if self.logical_n_past() + tokens.len() > self.opts.n_ctx {
+            return Err(format!("context overflow: {} tokens at position {} exceed n_ctx {}", tokens.len(), self.logical_n_past(), self.opts.n_ctx));
         }
         if let Some(bad) = tokens.iter().find(|t| **t as usize >= self.hp.n_vocab) {
             return Err(format!("token id {bad} out of range (n_vocab {})", self.hp.n_vocab));
@@ -1627,7 +1630,7 @@ impl<B: Backend + Send> Forward for GpuModel<B> {
         self.hp.n_vocab
     }
     fn n_past(&self) -> usize {
-        self.n_past
+        self.logical_n_past()
     }
 
     fn eval(&mut self, tokens: &[u32]) -> Result<Vec<f32>, String> {
@@ -1635,6 +1638,10 @@ impl<B: Backend + Send> Forward for GpuModel<B> {
     }
 
     fn reset(&mut self) {
+        self.kspec_reject();
+        if let Some(k) = self.kspec.as_mut() {
+            k.clear();
+        }
         self.reject_pending();
         self.dec.clear();
         if let Some(w) = self.wide.as_mut() {
@@ -1681,6 +1688,7 @@ impl<B: Backend + Send> Forward for GpuModel<B> {
     }
 
     fn restore(&mut self, id: SnapshotId) -> Result<(), String> {
+        self.kspec_reject();
         self.reject_pending();
         let s = self.snapshots.get(&id).ok_or_else(|| format!("unknown snapshot {id}"))?;
         if !s.valid {
@@ -1691,6 +1699,9 @@ impl<B: Backend + Send> Forward for GpuModel<B> {
         }
         self.be.copy(s.buf.into(), self.state.into(), self.plan.state).map_err(|e| format!("restore: {e}"))?;
         self.dec.clear();
+        if let Some(k) = self.kspec.as_mut() {
+            k.clear();
+        }
         if let Some(w) = self.wide.as_mut() {
             w.clear();
         }
@@ -1720,6 +1731,12 @@ impl<B: Backend + Send> Forward for GpuModel<B> {
     }
 
     fn accept_draft(&mut self) -> Result<Vec<f32>, String> {
+        if self.kspec_pending() {
+            return self.kspec_accept(0).map(dense);
+        }
+        if self.wide_pending() {
+            return self.wide_accept(0).map(dense);
+        }
         self.accept_draft_impl(0).map(dense)
     }
 
@@ -1732,6 +1749,9 @@ impl<B: Backend + Send> Forward for GpuModel<B> {
     }
 
     fn accept_draft_k(&mut self, k: usize) -> Result<Logits, String> {
+        if self.kspec_pending() {
+            return self.kspec_accept(k);
+        }
         if self.wide_pending() {
             return self.wide_accept(k);
         }
@@ -1739,15 +1759,23 @@ impl<B: Backend + Send> Forward for GpuModel<B> {
     }
 
     fn reject_draft(&mut self) {
+        self.kspec_reject();
         self.wide_reject();
         self.reject_pending();
     }
 
     fn max_drafts(&self) -> usize {
-        self.wide_drafts().max(self.has_draft_head() as usize)
+        if self.kspec.is_some() {
+            MAX_LOGIT_ROWS - 1
+        } else {
+            self.wide_drafts().max(self.has_draft_head() as usize)
+        }
     }
 
     fn draft_n(&mut self, token: u32, n: usize) -> Result<Vec<u32>, String> {
+        if self.kspec.is_some() {
+            return self.kspec_draft_step(token, n, false).map(|(d, _)| d);
+        }
         if n > 1 && self.wide_drafts() > 0 {
             return self.wide_draft(token, n);
         }
@@ -1755,6 +1783,9 @@ impl<B: Backend + Send> Forward for GpuModel<B> {
     }
 
     fn eval_drafts_k(&mut self, token: u32, drafts: &[u32], k: usize) -> Result<Logits, String> {
+        if self.kspec.is_some() {
+            return self.kspec_eval(token, drafts, k);
+        }
         if self.wide.as_ref().is_some_and(|w| w.active) {
             return self.wide_eval(token, drafts, k);
         }

@@ -230,30 +230,37 @@ fn want_draft(args: &Args) -> (bool, Vec<String>) {
         Some(other) => notes.push(format!("--spec-type {other} is not implemented (only draft-mtp); drafting with the model's MTP head if it has one")),
     }
     if let Some(v) = &args.spec_draft_n_max {
+        let max = decodrs_model::gpu::MAX_LOGIT_ROWS - 1;
         match v.parse::<usize>() {
             Ok(0) => on = false,
-            Ok(1) => {}
-            Ok(_) if draft_width(args) > 1 => {}
-            Ok(n) => notes.push(format!("--spec-draft-n-max {n}: one token is drafted per step (more need --backend gpu2)")),
+            Ok(n) if n <= max => {}
+            Ok(n) => notes.push(format!("--spec-draft-n-max {n}: at most {max} tokens are drafted per step")),
             Err(_) => notes.push(format!("--spec-draft-n-max {v}: not a number, ignored")),
         }
     }
     (on, notes)
 }
 
-/// Tokens drafted per pass: more than one only on two devices, where the
-/// second verifies the extra ones (`--backend gpu2 --spec-draft-n-max 2..`;
-/// the weights are then loaded on both cards).
+/// True when `path` is a PTQ1_0 GGUF (checked from `token_embd.weight` metadata only).
+fn is_ptq_gguf(path: &str) -> bool {
+    decodrs_gguf::GgufFile::open(std::path::Path::new(path))
+        .ok()
+        .and_then(|g| g.tensor("token_embd.weight").map(|t| t.ggml_type == decodrs_gguf::ggml_type::PTQ1_0))
+        .unwrap_or(false)
+}
+
+/// Tokens drafted per pass: clamped to `MAX_LOGIT_ROWS - 1`; `Session` further
+/// clamps to the loaded model's `Forward::max_drafts()`.
 fn draft_width(args: &Args) -> usize {
+    let max = decodrs_model::gpu::MAX_LOGIT_ROWS - 1;
     if args.model_draft.is_some() {
-        return args.spec_draft_n_max.as_deref().and_then(|v| v.parse::<usize>().ok()).unwrap_or(4).clamp(1, decodrs_model::gpu::MAX_LOGIT_ROWS - 1);
+        return args.spec_draft_n_max.as_deref().and_then(|v| v.parse::<usize>().ok()).unwrap_or(4).clamp(1, max);
     }
-    let n = args.spec_draft_n_max.as_deref().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1);
-    if args.backend == "gpu2" && !args.no_draft {
-        n.clamp(1, 3)
-    } else {
-        n.min(1)
-    }
+    let default_n = match args.model.as_deref() {
+        Some(p) if !is_ptq_gguf(p) => 4,
+        _ => 1,
+    };
+    args.spec_draft_n_max.as_deref().and_then(|v| v.parse::<usize>().ok()).unwrap_or(default_n).clamp(1, max)
 }
 
 /// Map llama-server's multi-letter single-dash flags to long options clap
@@ -307,7 +314,7 @@ where
         Err(e) => return Err(e.to_string()),
     };
     if model.has_draft_head() {
-        eprintln!("srv    load_model: MTP draft head loaded: speculative decoding 'draft-mtp', up to {} drafted token(s) per step", model.wide_drafts().max(1));
+        eprintln!("srv    load_model: MTP draft head loaded: speculative decoding 'draft-mtp', up to {} drafted token(s) per step", model.max_drafts());
     } else if draft {
         eprintln!("srv    load_model: the model has no MTP draft head; decoding without drafts");
     }
@@ -391,8 +398,9 @@ fn load_engine(args: &Args) -> Result<Arc<dyn Engine>, String> {
         // two NVIDIA devices, the layers split between them (see decodrs_gpu::nv2)
         "gpu2" => {
             use decodrs_gpu::nv2::{Nv2Backend, Nv2Options};
-            let wide = draft_width(args) > 1 && want_draft(args).0;
-            // several drafts per pass need the weights on both cards
+            // Only PTQ1_0 models replicate weights across both cards for wide multi-draft;
+            // block-quantised models verify multiple drafts through the split general pass.
+            let wide = is_ptq_gguf(path) && draft_width(args) > 1 && want_draft(args).0;
             let open = move || Nv2Backend::with_options(Nv2Options { replicate: wide || Nv2Options::default().replicate, ..Default::default() });
             gpu_forward(path, args.ctx, want_draft(args).0, wide, open)?
         }
@@ -610,17 +618,20 @@ async fn run_router(p: Parsed, models: &serde_yaml_ng::Value) {
         eprintln!("srv  llama_server: warning: listening on {} without --api-key or --api-key-file: anyone who can reach this address can use the models", args.host);
     }
     // SIGTERM too (systemd): the loaded model is stopped before the router exits
-    let shutdown = async {
-        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("SIGTERM handler");
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = term.recv() => {}
-        }
-    };
-    if let Err(e) = axum::serve(listener, app).with_graceful_shutdown(shutdown).await {
+    if let Err(e) = axum::serve(listener, app).with_graceful_shutdown(shutdown_signal()).await {
         eprintln!("server error: {e}");
     }
     swapper.shutdown().await;
+}
+
+/// Wait for SIGINT (Ctrl-C) or SIGTERM (systemd / container stop).
+async fn shutdown_signal() {
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .expect("SIGTERM handler");
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = term.recv() => {}
+    }
 }
 
 /// A router's model server exits when the router is gone (killed without
@@ -796,11 +807,8 @@ async fn main() {
             args.rate_limit_rpm, args.max_concurrent_per_key
         );
     }
-    let shutdown = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
     if let Err(e) = axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown)
+        .with_graceful_shutdown(shutdown_signal())
         .await
     {
         eprintln!("server error: {e}");
@@ -865,8 +873,9 @@ mod tests {
         assert_eq!(draft("-m m.gguf --spec-type none"), (false, 0));
         assert_eq!(draft("-m m.gguf --spec-type draft-mtp --spec-draft-n-max 0"), (false, 0));
         assert_eq!(draft("-m m.gguf --no-draft"), (false, 0));
-        // requests this server does not implement are answered with a note
-        assert_eq!(draft("-m m.gguf --spec-draft-n-max 4"), (true, 1));
+        // multi-draft up to MAX_LOGIT_ROWS - 1 is supported; larger values get a note
+        assert_eq!(draft("-m m.gguf --spec-draft-n-max 4"), (true, 0));
+        assert_eq!(draft("-m m.gguf --spec-draft-n-max 16"), (true, 1));
         assert_eq!(draft("-m m.gguf --spec-type ngram-cache"), (true, 1));
         assert_eq!(draft("-m m.gguf --spec-draft-n-max many"), (true, 1));
     }

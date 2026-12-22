@@ -149,7 +149,7 @@ impl CpuMtp {
             }
             Ok(g.dequantize_f32(t)?)
         };
-        // the head's own table, or (llama.cpp's fallback) the trunk's
+        // the head's own table, or (llama.cpp's fallback) the trunk's when plain
         let embed = match g.tensor(&n("nextn.embed_tokens.weight")) {
             Some(t) => {
                 if t.dims != [e as u64, hp.n_vocab as u64] {
@@ -157,7 +157,16 @@ impl CpuMtp {
                 }
                 t.clone()
             }
-            None => return Err(ModelError::Unsupported("MTP block without nextn.embed_tokens (shared latent table)".into())),
+            None => {
+                if hp.hadamard.as_ref().is_some_and(|h| h.inverse_weight_names.contains("token_embd.weight")) {
+                    return Err(ModelError::Unsupported("MTP block without nextn.embed_tokens (shared latent table)".into()));
+                }
+                let t = g.tensor("token_embd.weight").ok_or_else(|| ModelError::MissingTensor("token_embd.weight".into()))?;
+                if t.dims != [e as u64, hp.n_vocab as u64] {
+                    return Err(ModelError::Unsupported(format!("{}: dims {:?}", t.name, t.dims)));
+                }
+                t.clone()
+            }
         };
         let head_norm = match g.tensor(&n("nextn.shared_head_norm.weight")) {
             Some(_) => vec_f32(&n("nextn.shared_head_norm.weight"), e)?,

@@ -391,21 +391,29 @@ fn expand_stack(
     mut stack: Stack,
     out: &mut Vec<Stack>,
     seen: &mut HashSet<Stack>,
-    visiting: &mut Vec<u32>,
+    visiting: &mut Vec<(u32, usize)>,
 ) {
     if out.len() >= MAX_STACKS {
         return;
     }
+    let mut popped_visiting: Vec<(u32, usize)> = Vec::new();
     loop {
         let Some(&top) = stack.last() else {
             if seen.insert(stack.clone()) {
                 out.push(stack);
             }
-            return;
+            break;
         };
         let alt = &g.rules[top.rule as usize][top.alt as usize];
         if top.elem as usize >= alt.len() {
             stack.pop();
+            while let Some(&last) = visiting.last() {
+                if last.1 >= stack.len() {
+                    popped_visiting.push(visiting.pop().unwrap());
+                } else {
+                    break;
+                }
+            }
             if let Some(parent) = stack.last_mut() {
                 parent.elem += 1;
             }
@@ -416,14 +424,28 @@ fn expand_stack(
                 if seen.insert(stack.clone()) {
                     out.push(stack);
                 }
-                return;
+                break;
             }
             Elem::RuleRef(child) => {
                 let child = *child;
-                if stack.len() >= MAX_STACK_DEPTH || visiting.contains(&child) {
-                    return;
+                // Tail-call optimization: when `child` is the last element of
+                // `top`, pop `top` before pushing `child` so right-recursive
+                // repetitions (`char*`, `char+`, `atom{0,N}`, `("," item)*`)
+                // run in O(1) stack depth instead of hitting `MAX_STACK_DEPTH`.
+                let is_tail = top.elem as usize + 1 == alt.len();
+                if (!is_tail && stack.len() >= MAX_STACK_DEPTH)
+                    || visiting.iter().any(|&(r, _)| r == child)
+                {
+                    break;
                 }
-                visiting.push(child);
+                if !seen.insert(stack.clone()) {
+                    break;
+                }
+                if is_tail {
+                    stack.pop();
+                }
+                let depth = stack.len();
+                visiting.push((child, depth));
                 let n_alts = g.rules[child as usize].len();
                 for a in 0..n_alts {
                     if out.len() >= MAX_STACKS {
@@ -434,9 +456,12 @@ fn expand_stack(
                     expand_stack(g, next, out, seen, visiting);
                 }
                 visiting.pop();
-                return;
+                break;
             }
         }
+    }
+    while let Some(v) = popped_visiting.pop() {
+        visiting.push(v);
     }
 }
 

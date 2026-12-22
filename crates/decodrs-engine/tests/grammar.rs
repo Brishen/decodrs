@@ -548,3 +548,57 @@ fn session_generate_json_schema_and_draft_equivalence() {
         assert!(obj["n"].as_u64().is_some());
     }
 }
+
+#[test]
+fn long_json_strings_and_arrays_do_not_hit_stack_limit() {
+    // Regression: without tail-call optimization in `expand_stack`, `char*`
+    // grew the stack by 1 frame per character and capped JSON strings at ~507 chars.
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "caption": { "type": "string" },
+            "tags": { "type": "array", "items": { "type": "string" } }
+        },
+        "required": ["caption", "tags"],
+        "additionalProperties": false
+    });
+    let gbnf = json_schema_to_gbnf(&schema).unwrap();
+
+    // 4,000-character string (far past MAX_STACK_DEPTH = 512) + 800-item array.
+    let long_caption = "A detailed description of the scene with many words. ".repeat(80);
+    assert!(long_caption.len() > 4000);
+    let tags: Vec<String> = (0..800).map(|i| format!("tag_{i}")).collect();
+    let doc = json!({ "caption": long_caption, "tags": tags }).to_string();
+    assert!(matches_full(&gbnf, &doc), "grammar rejected long JSON document (len={})", doc.len());
+    assert!(matches_full_bulk(&gbnf, &doc));
+
+    // Bounded maxLength up to MAX_REPEAT (exercises make_opt_chain tail calls).
+    let bounded_schema = json!({
+        "type": "object",
+        "properties": { "s": { "type": "string", "maxLength": 256 } },
+        "required": ["s"],
+        "additionalProperties": false
+    });
+    let bounded_gbnf = json_schema_to_gbnf(&bounded_schema).unwrap();
+    let ok_doc = json!({ "s": "a".repeat(256) }).to_string();
+    let too_long_doc = json!({ "s": "a".repeat(257) }).to_string();
+    assert!(matches_full(&bounded_gbnf, &ok_doc));
+    assert!(!matches_full(&bounded_gbnf, &too_long_doc));
+
+    // Consecutive nullable references and epsilon cycles must still terminate cleanly.
+    let nullable = r#"
+        root ::= a b
+        a ::= "" | "x"
+        b ::= a "y"
+    "#;
+    assert!(matches_full(nullable, "y"));
+    assert!(matches_full(nullable, "xy"));
+    assert!(matches_full(nullable, "xxy"));
+
+    let tail_cycle = r#"
+        root ::= a "z"
+        a ::= b | ""
+        b ::= a
+    "#;
+    assert!(matches_full(tail_cycle, "z"));
+}

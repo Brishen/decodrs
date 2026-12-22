@@ -29,6 +29,8 @@
 //! logits keeping a k-element min-heap, then work on k elements only — no
 //! full sort, no exp over the vocabulary.
 
+use crate::grammar::{GrammarMatcher, GrammarVocab};
+
 /// The sampling parameters used by [`Sampler::sample`] (subset of `GenParams`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SamplingParams {
@@ -183,6 +185,266 @@ impl Sampler {
             0
         } else {
             p.top_k
+        }
+    }
+
+    /// Like [`needs_top`](Self::needs_top), returning `0` (dense logits) when a
+    /// grammar constraint is present so valid tokens outside the unconstrained
+    /// top-k remain reachable.
+    pub fn needs_top_with_grammar(p: &SamplingParams, n_vocab: usize, has_grammar: bool) -> usize {
+        if has_grammar {
+            0
+        } else {
+            Self::needs_top(p, n_vocab)
+        }
+    }
+
+    /// [`sample_logits`](Self::sample_logits) with an optional active grammar constraint.
+    pub fn sample_logits_constrained(
+        &mut self,
+        logits: &decodrs_api::Logits,
+        p: &SamplingParams,
+        rng: &mut Rng,
+        grammar: Option<(&GrammarMatcher, &GrammarVocab)>,
+    ) -> u32 {
+        let Some((g, v)) = grammar.filter(|(g, _)| g.is_active()) else {
+            return self.sample_logits(logits, p, rng);
+        };
+        if !(p.temperature > 0.0) || !p.temperature.is_finite() {
+            let _ = rng.next_f64();
+            return self.argmax_constrained(logits, g, v);
+        }
+        self.fill_constrained_candidates(logits, p, g, v);
+        self.draw(p.temperature, rng)
+    }
+
+    /// [`verify_draft_logits`](Self::verify_draft_logits) with an optional active grammar constraint.
+    pub fn verify_draft_logits_constrained(
+        &mut self,
+        logits: &decodrs_api::Logits,
+        draft: u32,
+        p: &SamplingParams,
+        rng: &mut Rng,
+        grammar: Option<(&GrammarMatcher, &GrammarVocab)>,
+    ) -> (bool, u32) {
+        let Some((g, v)) = grammar.filter(|(g, _)| g.is_active()) else {
+            return self.verify_draft_logits(logits, draft, p, rng);
+        };
+        if !(p.temperature > 0.0) || !p.temperature.is_finite() {
+            let tok = self.sample_logits_constrained(logits, p, rng, Some((g, v)));
+            return (tok == draft, tok);
+        }
+        self.fill_constrained_candidates(logits, p, g, v);
+        self.verify_from_cands(draft, p.temperature, rng)
+    }
+
+    fn argmax_constrained(&self, logits: &decodrs_api::Logits, g: &GrammarMatcher, v: &GrammarVocab) -> u32 {
+        let mut best: Option<(f32, u32)> = None;
+        let mut fallback_eog: Option<(f32, u32)> = None;
+        let limit = v.len();
+        match logits {
+            decodrs_api::Logits::Dense(l) => {
+                assert!(!l.is_empty(), "empty logits");
+                for (i, &raw) in l.iter().enumerate().take(limit) {
+                    let x = clean(raw);
+                    if best.is_none_or(|(bl, _)| x > bl) && g.accepts_token(v, i as u32) {
+                        best = Some((x, i as u32));
+                    }
+                    if best.is_none() && v.is_eog(i as u32) && fallback_eog.is_none_or(|(bl, _)| x > bl) {
+                        fallback_eog = Some((x, i as u32));
+                    }
+                }
+                if let Some((_, id)) = best {
+                    return id;
+                }
+                if let Some((_, id)) = fallback_eog {
+                    return id;
+                }
+                argmax(l)
+            }
+            decodrs_api::Logits::Sparse(cands) => {
+                assert!(!cands.is_empty(), "empty logits");
+                for &(id, raw) in cands {
+                    let x = clean(raw);
+                    if best.is_none_or(|(bl, bi)| x > bl || (x == bl && id < bi)) && g.accepts_token(v, id) {
+                        best = Some((x, id));
+                    }
+                }
+                best.map(|(_, id)| id).unwrap_or(cands[0].0)
+            }
+        }
+    }
+
+    fn fill_constrained_candidates(
+        &mut self,
+        logits: &decodrs_api::Logits,
+        p: &SamplingParams,
+        g: &GrammarMatcher,
+        v: &GrammarVocab,
+    ) {
+        match logits {
+            decodrs_api::Logits::Dense(l) => {
+                assert!(!l.is_empty(), "empty logits");
+                let n = l.len().min(v.len());
+                let k = if p.top_k == 0 || p.top_k >= n { n } else { p.top_k };
+                if k < n {
+                    self.select_top_k_constrained(&l[..n], k, g, v);
+                    if !self.cands.is_empty() {
+                        self.apply_top_p_min_p(p, None);
+                    }
+                } else {
+                    self.full_vocab_candidates_constrained(&l[..n], p, g, v);
+                }
+                if self.cands.is_empty() {
+                    // Dead-end grammar fallback: emit highest-logit EOG or global argmax.
+                    let fb = self.argmax_constrained(logits, g, v);
+                    self.cands.push(Cand { logit: clean(l[fb as usize]), id: fb });
+                }
+            }
+            decodrs_api::Logits::Sparse(cands) => {
+                assert!(!cands.is_empty(), "empty logits");
+                self.cands.clear();
+                for &(id, raw) in cands {
+                    if g.accepts_token(v, id) {
+                        self.cands.push(Cand { logit: clean(raw), id });
+                    }
+                }
+                if self.cands.is_empty() {
+                    self.cands.push(Cand { logit: clean(cands[0].1), id: cands[0].0 });
+                } else {
+                    self.cands.sort_unstable_by(|a, b| if better(*a, *b) { std::cmp::Ordering::Less } else { std::cmp::Ordering::Greater });
+                    if p.top_k > 0 {
+                        self.cands.truncate(p.top_k);
+                    }
+                    self.apply_top_p_min_p(p, None);
+                }
+            }
+        }
+    }
+
+    fn select_top_k_constrained(&mut self, logits: &[f32], k: usize, g: &GrammarMatcher, v: &GrammarVocab) {
+        let h = &mut self.cands;
+        h.clear();
+        h.reserve(k);
+        let worse = |a: Cand, b: Cand| better(b, a);
+        let sift_down = |h: &mut [Cand], mut i: usize| {
+            let n = h.len();
+            loop {
+                let l = 2 * i + 1;
+                if l >= n {
+                    break;
+                }
+                let r = l + 1;
+                let m = if r < n && worse(h[r], h[l]) { r } else { l };
+                if worse(h[m], h[i]) {
+                    h.swap(m, i);
+                    i = m;
+                } else {
+                    break;
+                }
+            }
+        };
+        let mut thr = f32::NEG_INFINITY;
+        for (i, &raw) in logits.iter().enumerate() {
+            let l = clean(raw);
+            if h.len() == k && !(l > thr) {
+                continue;
+            }
+            if !g.accepts_token(v, i as u32) {
+                continue;
+            }
+            let cand = Cand { logit: l, id: i as u32 };
+            if h.len() < k {
+                h.push(cand);
+                let mut c = h.len() - 1;
+                while c > 0 {
+                    let par = (c - 1) / 2;
+                    if worse(h[c], h[par]) {
+                        h.swap(c, par);
+                        c = par;
+                    } else {
+                        break;
+                    }
+                }
+                if h.len() == k {
+                    thr = h[0].logit;
+                }
+            } else {
+                h[0] = cand;
+                sift_down(h, 0);
+                thr = h[0].logit;
+            }
+        }
+        h.sort_unstable_by(|a, b| if better(*a, *b) { std::cmp::Ordering::Less } else { std::cmp::Ordering::Greater });
+    }
+
+    fn full_vocab_candidates_constrained(&mut self, logits: &[f32], p: &SamplingParams, g: &GrammarMatcher, v: &GrammarVocab) {
+        let top_p = if p.top_p.is_finite() { p.top_p.clamp(0.0, 1.0) } else { 1.0 };
+        let min_p = if p.min_p.is_finite() { p.min_p.clamp(0.0, 1.0) } else { 0.0 };
+        let mut max_l = f32::NEG_INFINITY;
+        for (i, &raw) in logits.iter().enumerate() {
+            let l = clean(raw);
+            if l > max_l && g.accepts_token(v, i as u32) {
+                max_l = l;
+            }
+        }
+        self.cands.clear();
+        if !max_l.is_finite() {
+            return;
+        }
+        let thr = if min_p > 0.0 { max_l + min_p.ln() } else { f32::NEG_INFINITY };
+        for (i, &raw) in logits.iter().enumerate() {
+            let l = clean(raw);
+            if l >= thr && g.accepts_token(v, i as u32) {
+                self.cands.push(Cand { logit: l, id: i as u32 });
+            }
+        }
+        if top_p < 1.0 || min_p > 0.0 {
+            self.cands.sort_unstable_by(|a, b| if better(*a, *b) { std::cmp::Ordering::Less } else { std::cmp::Ordering::Greater });
+            self.apply_top_p_min_p(p, None);
+        }
+    }
+
+    fn verify_from_cands(&mut self, draft: u32, temperature: f32, rng: &mut Rng) -> (bool, u32) {
+        let c = &self.cands;
+        if c.len() == 1 {
+            let _ = rng.next_f64();
+            let only = c[0].id;
+            return (only == draft, only);
+        }
+        let inv_t = 1.0 / temperature;
+        let max_l = c.iter().fold(f32::NEG_INFINITY, |m, x| m.max(x.logit)) * inv_t;
+        self.probs.clear();
+        let mut sum = 0.0f64;
+        let mut draft_idx = None;
+        for (i, x) in c.iter().enumerate() {
+            let e = (x.logit * inv_t - max_l).exp();
+            self.probs.push(e);
+            sum += e as f64;
+            if x.id == draft {
+                draft_idx = Some(i);
+            }
+        }
+        let p_draft = draft_idx.map_or(0.0f64, |i| self.probs[i] as f64);
+        let u = sum * rng.next_f64();
+        if u < p_draft {
+            return (true, draft);
+        }
+        let target = u - p_draft;
+        let mut run = 0.0f64;
+        for (i, &e) in self.probs.iter().enumerate() {
+            if Some(i) == draft_idx || e <= 0.0 {
+                continue;
+            }
+            run += e as f64;
+            if run >= target {
+                return (false, c[i].id);
+            }
+        }
+        if let Some(last) = self.probs.iter().enumerate().rev().find(|&(i, &e)| Some(i) != draft_idx && e > 0.0).map(|(i, _)| i) {
+            (false, c[last].id)
+        } else {
+            (true, draft)
         }
     }
 

@@ -24,11 +24,29 @@ pub struct GenParams {
     /// ordinary tokens): benchmarks that ask for an exact token count.
     /// Honoured by the multi-sequence scheduler.
     pub ignore_eos: bool,
+    /// Optional GBNF grammar constraining generated tokens (`None` = unconstrained).
+    pub grammar: Option<String>,
+    /// Optional trigger string (e.g. `"</think>"`) after which `grammar` activates,
+    /// allowing unconstrained reasoning before constrained content.
+    pub grammar_trigger: Option<String>,
 }
 
 impl Default for GenParams {
     fn default() -> Self {
-        Self { max_tokens: 4096, temperature: 1.0, top_p: 0.95, top_k: 20, min_p: 0.05, seed: None, cache_prompt: true, draft: true, draft_max: 8, ignore_eos: false }
+        Self {
+            max_tokens: 4096,
+            temperature: 1.0,
+            top_p: 0.95,
+            top_k: 20,
+            min_p: 0.05,
+            seed: None,
+            cache_prompt: true,
+            draft: true,
+            draft_max: 8,
+            ignore_eos: false,
+            grammar: None,
+            grammar_trigger: None,
+        }
     }
 }
 

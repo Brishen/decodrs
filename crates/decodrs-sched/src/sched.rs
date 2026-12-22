@@ -22,6 +22,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use decodrs_api::{GenParams, GenStats, Logits, StopReason};
+use decodrs_engine::grammar::{GrammarMatcher, GrammarVocab};
 use decodrs_engine::sampler::{Rng, Sampler, SamplingParams};
 
 use crate::alloc::{pages_for, Allocator, PageTable};
@@ -202,6 +203,7 @@ struct Req {
     top: usize,
     rng: Rng,
     sampler: Sampler,
+    grammar: Option<GrammarMatcher>,
     sink: Box<dyn TokenSink>,
     n_gen: usize,
     n_draft: usize,
@@ -238,6 +240,7 @@ pub struct Scheduler {
     lim: PassLimits,
     max_live: usize,
     is_eog: IsEog,
+    gvocab: Option<Arc<GrammarVocab>>,
     clock: Arc<dyn Clock>,
     alloc: Allocator,
     tree: PrefixTree,
@@ -256,6 +259,16 @@ pub struct Scheduler {
 
 impl Scheduler {
     pub fn new(caps: BatchCaps, cfg: SchedConfig, is_eog: IsEog, clock: Arc<dyn Clock>) -> Self {
+        Self::with_vocab(caps, cfg, is_eog, clock, None)
+    }
+
+    pub fn with_vocab(
+        caps: BatchCaps,
+        cfg: SchedConfig,
+        is_eog: IsEog,
+        clock: Arc<dyn Clock>,
+        gvocab: Option<Arc<GrammarVocab>>,
+    ) -> Self {
         let row_cap = cfg.row_cap.min(caps.max_rows).max(1);
         let lim = PassLimits {
             row_cap,
@@ -269,7 +282,7 @@ impl Scheduler {
         let mut cfg = cfg;
         cfg.boundary.sort_unstable();
         cfg.boundary.dedup();
-        Self { caps, cfg, lim, max_live, is_eog, clock, alloc, tree: PrefixTree::new(), reqs: BTreeMap::new(), next_req: 1, next_seq: 1, tick: 0, skipped_unreported: 0, stats: SchedStats::default(), timing: StepTiming::default(), trace: crate::evict_trace::EvictTrace::from_env() }
+        Self { caps, cfg, lim, max_live, is_eog, gvocab, clock, alloc, tree: PrefixTree::new(), reqs: BTreeMap::new(), next_req: 1, next_seq: 1, tick: 0, skipped_unreported: 0, stats: SchedStats::default(), timing: StepTiming::default(), trace: crate::evict_trace::EvictTrace::from_env() }
     }
 
     pub fn caps(&self) -> &BatchCaps {
@@ -326,10 +339,26 @@ impl Scheduler {
             sink.done(Err(e.clone()));
             return Err(e);
         }
+        let grammar = if let Some(src) = &params.grammar {
+            if self.gvocab.is_none() {
+                let e = "grammar constraining requires a vocabulary on the scheduler".to_string();
+                sink.done(Err(e.clone()));
+                return Err(e);
+            }
+            match GrammarMatcher::from_gbnf(src, params.grammar_trigger.clone()) {
+                Ok(m) => Some(m),
+                Err(e) => {
+                    sink.done(Err(e.clone()));
+                    return Err(e);
+                }
+            }
+        } else {
+            None
+        };
         let id = self.next_req;
         self.next_req += 1;
         let sp = SamplingParams::from(&params);
-        let top = Sampler::needs_top(&sp, self.caps.n_vocab);
+        let top = Sampler::needs_top_with_grammar(&sp, self.caps.n_vocab, grammar.is_some());
         let rng = Rng::new(params.seed.unwrap_or_else(Rng::entropy_seed));
         let n = prompt.len();
         self.reqs.insert(
@@ -343,6 +372,7 @@ impl Scheduler {
                 top,
                 rng,
                 sampler: Sampler::new(),
+                grammar,
                 sink,
                 n_gen: 0,
                 n_draft: 0,
@@ -1019,6 +1049,7 @@ impl Scheduler {
     fn sample(&mut self, fwd: &mut dyn BatchForward, id: u64, logits: Logits, draft: Option<(u32, Logits)>) -> Result<(), String> {
         let n_ctx = self.caps.n_ctx;
         let is_eog = self.is_eog.clone();
+        let gvocab = self.gvocab.as_deref();
         let now = self.now();
         let r = self.reqs.get_mut(&id).expect("live");
         let seq = r.live.as_ref().expect("live").seq;
@@ -1027,7 +1058,8 @@ impl Scheduler {
             let mut sampled = None;
             if let Some((guess, after)) = draft {
                 r.n_draft += 1;
-                let next = r.sampler.sample_logits(&logits, &r.sp, &mut r.rng);
+                let g = r.grammar.as_ref().zip(gvocab);
+                let next = r.sampler.sample_logits_constrained(&logits, &r.sp, &mut r.rng, g);
                 if next != guess {
                     fwd.draft_resolve(seq, false);
                     sampled = Some(next);
@@ -1036,6 +1068,9 @@ impl Scheduler {
                     let stop = if is_eog(next) && !r.params.ignore_eos {
                         Some(StopReason::Eos)
                     } else {
+                        if let (Some(gram), Some(gv)) = (&mut r.grammar, gvocab) {
+                            gram.accept_token(gv, next);
+                        }
                         r.n_gen += 1;
                         r.t_first.get_or_insert(now);
                         let pos = r.live.as_ref().expect("live").tokens.len();
@@ -1063,10 +1098,16 @@ impl Scheduler {
             }
             let tok = match sampled {
                 Some(t) => t,
-                None => r.sampler.sample_logits(&logits, &r.sp, &mut r.rng),
+                None => {
+                    let g = r.grammar.as_ref().zip(gvocab);
+                    r.sampler.sample_logits_constrained(&logits, &r.sp, &mut r.rng, g)
+                }
             };
             if is_eog(tok) && !r.params.ignore_eos {
                 break 'top Some(StopReason::Eos);
+            }
+            if let (Some(gram), Some(gv)) = (&mut r.grammar, gvocab) {
+                gram.accept_token(gv, tok);
             }
             r.n_gen += 1;
             r.t_first.get_or_insert(now);

@@ -11,22 +11,25 @@
 //! Concurrent `generate` calls queue on the mutex (one sequence).
 
 pub mod cpu;
+pub mod grammar;
 pub mod sampler;
 pub mod session;
 pub mod vocab;
 
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use decodrs_api::{Engine, Forward, GenParams, GenStats, StopReason};
 use decodrs_tok::Tokenizer;
 
 pub use cpu::CpuForward;
+pub use grammar::{CompiledGrammar, GrammarMatcher, GrammarVocab};
 pub use session::{CacheConfig, Resume, Session, SnapInfo, SnapKind};
 pub use vocab::{tokenizer_from_gguf, vocab_from_gguf, ChatMeta};
 
 pub struct ModelEngine {
     tok: Tokenizer,
+    gvocab: Arc<GrammarVocab>,
     meta: ChatMeta,
     n_ctx: usize,
     session: Mutex<Session>,
@@ -42,9 +45,12 @@ impl ModelEngine {
         cache: CacheConfig,
     ) -> Self {
         let n_ctx = forward.n_ctx();
-        let session = Session::new(forward, cache, tokenizer.eog_ids().to_vec());
+        let gvocab = Arc::new(GrammarVocab::from_tokenizer(&tokenizer));
+        let mut session = Session::new(forward, cache, tokenizer.eog_ids().to_vec());
+        session.set_grammar_vocab(gvocab.clone());
         Self {
             tok: tokenizer,
+            gvocab,
             meta,
             n_ctx,
             session: Mutex::new(session),
@@ -73,6 +79,10 @@ impl ModelEngine {
 
     pub fn tokenizer(&self) -> &Tokenizer {
         &self.tok
+    }
+
+    pub fn grammar_vocab(&self) -> &Arc<GrammarVocab> {
+        &self.gvocab
     }
 
     /// Lock the session (waits for a running generation). For diagnostics/tests.

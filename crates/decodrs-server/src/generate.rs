@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use decodrs_api::{Engine, GenParams, GenStats, StopReason};
 use decodrs_chat::{Delta, MessageParser, ParsedMessage, StopMatcher, Utf8Decoder};
+use decodrs_engine::grammar::{json_object_grammar, json_schema_to_gbnf, CompiledGrammar};
 use serde_json::{json, Map, Value};
 use tokio::sync::mpsc;
 
@@ -100,6 +101,9 @@ pub fn request_options(body: &Value, defaults: &GenParams) -> Result<RequestOpti
     if let Some(c) = body.get("cache_prompt").and_then(|v| v.as_bool()) {
         params.cache_prompt = c;
     }
+    if let Some(grammar) = parse_grammar_options(body)? {
+        params.grammar = Some(grammar);
+    }
     Ok(RequestOptions {
         stream,
         include_usage,
@@ -107,6 +111,73 @@ pub fn request_options(body: &Value, defaults: &GenParams) -> Result<RequestOpti
         stop,
         params,
     })
+}
+
+fn parse_grammar_options(body: &Value) -> Result<Option<String>, String> {
+    let mut gbnf: Option<String> = None;
+
+    if let Some(rf) = body.get("response_format") {
+        if !rf.is_null() {
+            let Some(obj) = rf.as_object() else {
+                return Err("'response_format' must be an object".into());
+            };
+            let Some(kind) = obj.get("type").and_then(|v| v.as_str()) else {
+                return Err("'response_format.type' must be a string".into());
+            };
+            match kind {
+                "text" => {}
+                "json_object" => {
+                    gbnf = Some(json_object_grammar());
+                }
+                "json_schema" => {
+                    let schema = if let Some(js) = obj.get("json_schema") {
+                        let Some(js_obj) = js.as_object() else {
+                            return Err("'response_format.json_schema' must be an object".into());
+                        };
+                        js_obj
+                            .get("schema")
+                            .ok_or_else(|| "'response_format.json_schema.schema' is required".to_string())?
+                    } else if let Some(s) = obj.get("schema") {
+                        s
+                    } else {
+                        return Err("'response_format.json_schema.schema' is required".into());
+                    };
+                    gbnf = Some(json_schema_to_gbnf(schema)?);
+                }
+                other => {
+                    return Err(format!("unsupported 'response_format.type': '{other}'"));
+                }
+            }
+        }
+    }
+
+    if let Some(js) = body.get("json_schema") {
+        if !js.is_null() {
+            if gbnf.is_some() {
+                return Err("cannot specify both 'response_format' and 'json_schema'".into());
+            }
+            gbnf = Some(json_schema_to_gbnf(js)?);
+        }
+    }
+
+    if let Some(g) = body.get("grammar") {
+        if !g.is_null() {
+            let Some(s) = g.as_str() else {
+                return Err("'grammar' must be a string".into());
+            };
+            if !s.is_empty() {
+                if gbnf.is_some() {
+                    return Err("cannot combine 'grammar' with 'response_format' or 'json_schema'".into());
+                }
+                gbnf = Some(s.to_string());
+            }
+        }
+    }
+
+    if let Some(ref src) = gbnf {
+        CompiledGrammar::parse(src)?;
+    }
+    Ok(gbnf)
 }
 
 /// Events from the generation worker.

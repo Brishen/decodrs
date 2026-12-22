@@ -95,6 +95,14 @@ pub(crate) async fn chat_completions<E: Engine + ?Sized + 'static>(
         );
     }
     let mut params = opts.params.clone();
+    if params.grammar.is_some()
+        && params.grammar_trigger.is_none()
+        && prepared.start == decodrs_chat::ParseStart::Reasoning
+        && prepared.format.name() != "inkling"
+        && !params.grammar.as_deref().unwrap_or("").contains("</think>")
+    {
+        params.grammar_trigger = Some("</think>".into());
+    }
     let room = n_ctx - tokens.len();
     params.max_tokens = st.cfg.limits.max_tokens(opts.max_tokens, room);
 

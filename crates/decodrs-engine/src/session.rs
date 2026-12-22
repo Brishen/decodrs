@@ -51,10 +51,12 @@
 //!    same branch);
 //! 2. everything else (branch leaves, System snapshots).
 
+use std::sync::Arc;
 use std::time::Instant;
 
 use decodrs_api::{Forward, GenParams, GenStats, Logits, SnapshotId, StopReason};
 
+use crate::grammar::{GrammarMatcher, GrammarVocab};
 use crate::sampler::{Rng, Sampler, SamplingParams};
 
 /// Prompt-cache and prefill tuning.
@@ -143,6 +145,7 @@ pub struct Session {
     clock: u64,
     req: u64,
     sampler: Sampler,
+    gvocab: Option<Arc<GrammarVocab>>,
     last_resume: Resume,
     in_prefill: bool,
 }
@@ -171,9 +174,16 @@ impl Session {
             clock: 0,
             req: 0,
             sampler: Sampler::new(),
+            gvocab: None,
             last_resume: Resume::Reset,
             in_prefill: false,
         }
+    }
+
+    /// Attach a compact vocabulary byte table so `GenParams::grammar` can
+    /// constrain token sampling.
+    pub fn set_grammar_vocab(&mut self, vocab: Arc<GrammarVocab>) {
+        self.gvocab = Some(vocab);
     }
 
     pub fn n_ctx(&self) -> usize {
@@ -537,9 +547,15 @@ impl Session {
 
         let t1 = Instant::now();
         let sp = SamplingParams::from(params);
+        let mut grammar = match (&params.grammar, &self.gvocab) {
+            (Some(gbnf), Some(_)) => Some(GrammarMatcher::from_gbnf(gbnf, params.grammar_trigger.clone())?),
+            (Some(_), None) => return Err("grammar requested but engine has no vocabulary attached".into()),
+            (None, _) => None,
+        };
+        let gvocab = self.gvocab.as_deref();
         // how many of the best logits the sampler looks at (0 = all of them):
         // a forward pass may then skip copying the rest to the host
-        let top = Sampler::needs_top(&sp, n_vocab);
+        let top = Sampler::needs_top_with_grammar(&sp, n_vocab, grammar.is_some());
         let mut rng = Rng::new(params.seed.unwrap_or_else(Rng::entropy_seed));
         let mut n_gen = 0usize;
         // Draft-and-verify: after each sampled token ask the forward pass for
@@ -557,8 +573,16 @@ impl Session {
             }
             let tok = match sampled.take() {
                 Some(t) => t,
-                None => self.sampler.sample_logits(&logits, &sp, &mut rng),
+                None => self.sampler.sample_logits_constrained(
+                    &logits,
+                    &sp,
+                    &mut rng,
+                    grammar.as_ref().zip(gvocab),
+                ),
             };
+            if let (Some(g), Some(v)) = (grammar.as_mut(), gvocab) {
+                g.accept_token(v, tok);
+            }
             if !params.ignore_eos && is_eog(tok) {
                 break StopReason::Eos;
             }
@@ -610,11 +634,19 @@ impl Session {
             // have been evaluated there is not committed here either.
             let mut stop = None;
             for &guess in &drafts {
-                let next = self.sampler.sample_logits(&logits, &sp, &mut rng);
+                let next = self.sampler.sample_logits_constrained(
+                    &logits,
+                    &sp,
+                    &mut rng,
+                    grammar.as_ref().zip(gvocab),
+                );
                 if next != guess {
                     self.fwd.reject_draft();
                     sampled = Some(next);
                     break;
+                }
+                if let (Some(g), Some(v)) = (grammar.as_mut(), gvocab) {
+                    g.accept_token(v, next);
                 }
                 stop = if !params.ignore_eos && is_eog(next) {
                     Some(StopReason::Eos)

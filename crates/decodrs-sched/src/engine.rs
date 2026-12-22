@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use decodrs_api::{Engine, GenParams, GenStats, StopReason};
+use decodrs_engine::GrammarVocab;
 
 use crate::clock::WallClock;
 use crate::forward::BatchForward;
@@ -30,13 +31,22 @@ pub struct SchedThread {
 
 impl SchedThread {
     pub fn spawn(fwd: Box<dyn BatchForward>, cfg: SchedConfig, is_eog: IsEog) -> Self {
+        Self::spawn_with_vocab(fwd, cfg, is_eog, None)
+    }
+
+    pub fn spawn_with_vocab(
+        fwd: Box<dyn BatchForward>,
+        cfg: SchedConfig,
+        is_eog: IsEog,
+        gvocab: Option<Arc<GrammarVocab>>,
+    ) -> Self {
         let (tx, rx): (Sender<Msg>, Receiver<Msg>) = mpsc::channel();
         let gauges = Arc::new(SchedGauges::default());
         let g = gauges.clone();
         let join = std::thread::Builder::new()
             .name("decodrs-sched".into())
             .spawn(move || {
-                let mut s = Scheduler::new(fwd.caps(), cfg, is_eog, Arc::new(WallClock::default()));
+                let mut s = Scheduler::with_vocab(fwd.caps(), cfg, is_eog, Arc::new(WallClock::default()), gvocab);
                 g.update(&s);
                 let mut clock = StepClock::from_env();
                 let mut timed = Timed::new(fwd);
@@ -139,6 +149,9 @@ pub trait Vocab: Send + Sync {
     fn tokenize(&self, text: &str, parse_special: bool) -> Vec<u32>;
     fn token_bytes(&self, token: u32) -> Vec<u8>;
     fn is_eog(&self, token: u32) -> bool;
+    fn is_control(&self, _token: u32) -> bool {
+        false
+    }
     fn chat_template(&self) -> Option<String>;
     fn bos_token(&self) -> String;
     fn eos_token(&self) -> String;
@@ -157,8 +170,15 @@ impl<V: Vocab + 'static> SchedEngine<V> {
     pub fn new(fwd: Box<dyn BatchForward>, vocab: V, cfg: SchedConfig) -> Self {
         let vocab = Arc::new(vocab);
         let n_ctx = fwd.caps().n_ctx;
+        let n_vocab = fwd.caps().n_vocab;
+        let gvocab = Arc::new(GrammarVocab::from_fn(
+            n_vocab,
+            |t| vocab.token_bytes(t),
+            |t| vocab.is_eog(t),
+            |t| vocab.is_control(t),
+        ));
         let v = vocab.clone();
-        let thread = SchedThread::spawn(fwd, cfg, Arc::new(move |t| v.is_eog(t)));
+        let thread = SchedThread::spawn_with_vocab(fwd, cfg, Arc::new(move |t| v.is_eog(t)), Some(gvocab));
         Self { vocab, n_ctx, thread }
     }
 

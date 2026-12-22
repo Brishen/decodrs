@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use decodrs_api::{Engine, GenParams, GenStats, StopReason};
-use decodrs_engine::{tokenizer_from_gguf, ChatMeta};
+use decodrs_engine::{tokenizer_from_gguf, ChatMeta, GrammarVocab};
 use decodrs_gpu::nv::{NvBackend, NvOptions};
 use decodrs_gpu::Backend;
 use decodrs_model::{BatchOptions, GpuModel, GpuOptions};
@@ -65,6 +65,9 @@ impl Vocab for Tok {
     fn is_eog(&self, token: u32) -> bool {
         self.tok.eog_ids().contains(&token)
     }
+    fn is_control(&self, token: u32) -> bool {
+        self.tok.is_control(token)
+    }
     fn chat_template(&self) -> Option<String> {
         self.meta.chat_template.clone()
     }
@@ -79,6 +82,10 @@ impl Vocab for Tok {
 impl Tok {
     pub(crate) fn eog_ids(&self) -> Vec<u32> {
         self.tok.eog_ids().to_vec()
+    }
+
+    pub(crate) fn grammar_vocab(&self) -> GrammarVocab {
+        GrammarVocab::from_tokenizer(&self.tok)
     }
 }
 
@@ -240,7 +247,13 @@ impl Router {
             }
             remember(c, prompt);
             let (cards, prompt) = (self.cards.clone(), prompt.to_vec());
-            let params = GenParams { max_tokens: 1, cache_prompt: true, ..params.clone() };
+            let params = GenParams {
+                max_tokens: 1,
+                cache_prompt: true,
+                grammar: None,
+                grammar_trigger: None,
+                ..params.clone()
+            };
             std::thread::spawn(move || {
                 let _guard = BusyGuard(&cards[i].busy);
                 // compare_exchange already incremented busy from 0 -> 1; compensate for BusyGuard::acquire

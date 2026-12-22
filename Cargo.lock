@@ -265,6 +265,7 @@ dependencies = [
  "decodrs-gpu",
  "decodrs-model",
  "decodrs-tok",
+ "serde_json",
 ]
 
 [[package]]

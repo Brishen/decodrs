@@ -10,6 +10,7 @@ decodrs-api = { path = "../decodrs-api" }
 decodrs-gguf = { path = "../decodrs-gguf" }
 decodrs-model = { path = "../decodrs-model" }
 decodrs-tok = { path = "../decodrs-tok" }
+serde_json = { version = "1", features = ["preserve_order"] }
 
 [dev-dependencies]
 decodrs-gpu = { path = "../decodrs-gpu" }

@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use decodrs_api::{Engine, EngineMetric, GenParams, GenStats, StopReason};
+use decodrs_engine::grammar::{GrammarMatcher, GrammarVocab};
 use decodrs_engine::sampler::{Rng, Sampler, SamplingParams};
 use decodrs_gpu::q4::Qwen4Ops;
 use decodrs_model::qwen4::mtp::session::MtpSession;
@@ -16,6 +17,7 @@ use crate::sched_engine::Tok;
 pub struct Q4MtpEngine<B: Qwen4Ops + Send + 'static> {
     sess: Mutex<MtpSession<B>>,
     tok: Tok,
+    gvocab: GrammarVocab,
     n_ctx: usize,
     n_vocab: usize,
     proposed: AtomicU64,
@@ -28,9 +30,11 @@ impl<B: Qwen4Ops + Send + 'static> Q4MtpEngine<B> {
     pub fn new(sess: MtpSession<B>, tok: Tok) -> Self {
         let n_ctx = sess.target.layout().n_ctx;
         let n_vocab = sess.target.hparams().n_vocab;
+        let gvocab = tok.grammar_vocab();
         Self {
             sess: Mutex::new(sess),
             tok,
+            gvocab,
             n_ctx,
             n_vocab,
             proposed: AtomicU64::new(0),
@@ -67,9 +71,14 @@ impl<B: Qwen4Ops + Send + 'static> Engine for Q4MtpEngine<B> {
     fn generate(&self, prompt: &[u32], params: &GenParams, on_token: &mut dyn FnMut(u32) -> bool) -> Result<(GenStats, StopReason), String> {
         let mut sess = self.sess.lock().map_err(|_| "qwen4 mtp engine lock poisoned".to_string())?;
         let ignore_eos = params.ignore_eos;
+        let grammar = match &params.grammar {
+            Some(src) => Some(GrammarMatcher::from_gbnf(src, params.grammar_trigger.clone())?),
+            None => None,
+        };
         let sp = SamplingParams::from(params);
-        let top_k = Sampler::needs_top(&sp, self.n_vocab);
-        let state = RefCell::new((Sampler::new(), Rng::new(params.seed.unwrap_or_else(Rng::entropy_seed))));
+        let top_k = Sampler::needs_top_with_grammar(&sp, self.n_vocab, grammar.is_some());
+        let state = RefCell::new((Sampler::new(), Rng::new(params.seed.unwrap_or_else(Rng::entropy_seed)), grammar));
+        let gvocab = &self.gvocab;
         let mut hit_eos = false;
         let mut cancelled = false;
         let (out, st) = sess.generate_with_sampler(
@@ -79,13 +88,21 @@ impl<B: Qwen4Ops + Send + 'static> Engine for Q4MtpEngine<B> {
             params.cache_prompt,
             |l| {
                 let mut g = state.borrow_mut();
-                let (ref mut sampler, ref mut rng) = *g;
-                sampler.sample_logits(l, &sp, rng)
+                let (ref mut sampler, ref mut rng, ref mut grammar) = *g;
+                let tok = sampler.sample_logits_constrained(l, &sp, rng, grammar.as_ref().map(|m| (m, gvocab)));
+                if let Some(m) = grammar.as_mut() {
+                    m.accept_token(gvocab, tok);
+                }
+                tok
             },
             |l, draft| {
                 let mut g = state.borrow_mut();
-                let (ref mut sampler, ref mut rng) = *g;
-                sampler.verify_draft_logits(l, draft, &sp, rng)
+                let (ref mut sampler, ref mut rng, ref mut grammar) = *g;
+                let (ok, tok) = sampler.verify_draft_logits_constrained(l, draft, &sp, rng, grammar.as_ref().map(|m| (m, gvocab)));
+                if let Some(m) = grammar.as_mut() {
+                    m.accept_token(gvocab, tok);
+                }
+                (ok, tok)
             },
             |t| {
                 if !ignore_eos && self.tok.is_eog(t) {

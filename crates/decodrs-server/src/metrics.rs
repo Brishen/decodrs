@@ -20,7 +20,7 @@ use decodrs_api::{EngineMetric, GenStats};
 /// Paths that get their own label; anything else is `other` (bounded labels).
 const ENDPOINTS: &[&str] = &[
     "/health", "/v1/health", "/models", "/v1/models", "/props", "/tokenize", "/detokenize", "/apply-template",
-    "/chat/completions", "/v1/chat/completions", "/completions", "/v1/completions", "/metrics",
+    "/chat/completions", "/v1/chat/completions", "/completions", "/v1/completions", "/metrics", "/models/load", "/models/unload",
 ];
 
 fn endpoint_label(path: &str) -> &'static str {

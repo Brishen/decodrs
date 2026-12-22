@@ -78,9 +78,22 @@ struct Args {
     /// Port to listen on.
     #[arg(long, default_value_t = 8080)]
     port: u16,
-    /// Path to the GGUF model.
+    /// Path to the GGUF model. With a `models:` map in the config file: the
+    /// model (a name of the map, or a path) to load at start-up.
     #[arg(short = 'm', long)]
     model: Option<String>,
+    /// With a `models:` map in the config file: seconds a model may take to
+    /// load before the request that asked for it fails.
+    #[arg(long, default_value_t = 900.0, value_name = "SECONDS", value_parser = decodrs_server::limits::parse_seconds)]
+    model_load_timeout: f64,
+    /// With a `models:` map in the config file: unload the model after this
+    /// many seconds without requests, freeing the cards. Unset: never.
+    #[arg(long, value_name = "SECONDS", value_parser = decodrs_server::limits::parse_seconds)]
+    model_idle_timeout: Option<f64>,
+    /// Run as a model server of a router (`models:`): no config file; the
+    /// router passes every setting on the command line.
+    #[arg(long, hide = true)]
+    router_child: bool,
     /// Context size in tokens (one slot, so this is also n_ctx_slot).
     #[arg(short = 'c', long = "ctx", alias = "ctx-size", default_value_t = 4096)]
     ctx: usize,
@@ -414,30 +427,236 @@ fn default_params(args: &Args) -> GenParams {
     p
 }
 
+/// The parsed command line and where its settings came from.
+struct Parsed {
+    args: Args,
+    matches: clap::ArgMatches,
+    file: Option<std::path::PathBuf>,
+    /// The config file's sections (`models`).
+    sections: serde_yaml_ng::Mapping,
+}
+
 /// Parse the command line with the config file's defaults merged in
 /// (see `decodrs_server::config`); handles `--print-config` and exits on errors.
-fn parse_args(argv: Vec<String>) -> (Args, Option<std::path::PathBuf>) {
+fn parse_args(argv: Vec<String>) -> Parsed {
     let cmd = Args::command();
-    let loaded = decodrs_server::config::merge_argv(&cmd, argv).unwrap_or_else(|e| {
-        eprintln!("error: {e}");
-        std::process::exit(2);
-    });
+    // a router's model server gets everything on its command line
+    let loaded = if argv.iter().any(|a| a == "--router-child") {
+        decodrs_server::config::Loaded { file: None, argv, sections: Default::default() }
+    } else {
+        decodrs_server::config::merge_argv(&cmd, argv).unwrap_or_else(|e| {
+            eprintln!("error: {e}");
+            std::process::exit(2);
+        })
+    };
     let matches = cmd.clone().get_matches_from(loaded.argv);
     let args = Args::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
     if args.print_config {
         print!("{}", decodrs_server::config::effective_yaml(&cmd, &matches, &["api_key"]));
         std::process::exit(0);
     }
-    (args, loaded.file)
+    Parsed { args, matches, file: loaded.file, sections: loaded.sections }
+}
+
+/// Options that belong to a router, not to the model servers it starts
+/// (clap ids). A `models:` entry may not set them, except `model`.
+const ROUTER_ONLY: &[&str] = &[
+    "config", "print_config", "api_key", "api_key_file", "generate_api_key", "cors_origin", "rate_limit_rpm",
+    "max_concurrent_per_key", "host", "port", "model", "alias", "model_load_timeout", "model_idle_timeout", "router_child",
+];
+
+/// The models of a `models:` map, each with the arguments of its server:
+/// the router's own settings (command line and config file; the
+/// environment is inherited), then the entry's, which win. Also the model
+/// `-m` names, which is loaded at start-up.
+fn swap_models(cmd: &clap::Command, m: &clap::ArgMatches, args: &Args, models: &serde_yaml_ng::Value, file: &std::path::Path) -> Result<(Vec<decodrs_server::swap::ModelSpec>, Option<String>), String> {
+    use clap::parser::ValueSource;
+    use serde_yaml_ng::Value;
+    let Value::Mapping(models) = models else { return Err(format!("config file {}: 'models' must map names to models", file.display())) };
+    // the router's settings for every model
+    let inherited = |skip: &[String]| -> Vec<String> {
+        let mut out = vec!["--router-child".to_string()];
+        for a in cmd.get_arguments() {
+            let id = a.get_id().as_str();
+            if ROUTER_ONLY.contains(&id) || skip.iter().any(|s| s == id) || m.value_source(id) != Some(ValueSource::CommandLine) {
+                continue;
+            }
+            let Some(long) = a.get_long() else { continue };
+            if !a.get_action().takes_values() {
+                if m.get_flag(id) {
+                    out.push(format!("--{long}"));
+                }
+                continue;
+            }
+            let vals: Vec<String> = m.get_raw(id).map(|r| r.map(|v| v.to_string_lossy().into_owned()).collect()).unwrap_or_default();
+            if vals.is_empty() {
+                out.push(format!("--{long}"));
+            }
+            out.extend(vals.iter().map(|v| format!("--{long}={v}")));
+        }
+        out
+    };
+    let mut specs: Vec<decodrs_server::swap::ModelSpec> = Vec::new();
+    for (k, v) in models {
+        let Value::String(name) = k else { return Err(format!("config file {}: model name {k:?} is not a string", file.display())) };
+        let at = |msg: String| format!("config file {}: model '{name}': {msg}", file.display());
+        let entry = match v {
+            // `name: /path/to/model.gguf`
+            Value::String(path) => [(Value::String("model".into()), Value::String(path.clone()))].into_iter().collect(),
+            Value::Mapping(e) => e.clone(),
+            _ => return Err(at("expected a GGUF path or a map of options".into())),
+        };
+        let own = decodrs_server::config::map_args(cmd, &entry, &at)?;
+        if let Some((id, _)) = own.iter().find(|(id, _)| id != "model" && ROUTER_ONLY.contains(&id.as_str())) {
+            return Err(at(format!("'{id}' is a setting of the router, not of a model")));
+        }
+        if !own.iter().any(|(id, a)| id == "model" && !a.is_empty()) {
+            return Err(at("'model' (the GGUF path) is required".into()));
+        }
+        let ids: Vec<String> = own.iter().map(|(id, _)| id.clone()).collect();
+        let mut a = inherited(&ids);
+        a.extend(["--alias".to_string(), name.clone()]);
+        a.extend(own.into_iter().flat_map(|(_, a)| a));
+        specs.push(decodrs_server::swap::ModelSpec { name: name.clone(), args: a });
+    }
+    // -m: a name, an entry's path, or a model of its own
+    let preload = match &args.model {
+        None => None,
+        Some(want) => {
+            let path_of = |s: &decodrs_server::swap::ModelSpec| s.args.windows(2).rev().find(|w| w[0] == "--model").map(|w| w[1].clone());
+            if let Some(s) = specs.iter().find(|s| &s.name == want || path_of(s).as_deref() == Some(want.as_str())) {
+                Some(s.name.clone())
+            } else {
+                let name = args.alias.clone().unwrap_or_else(|| std::path::Path::new(want).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_else(|| want.clone()));
+                if specs.iter().any(|s| s.name == name) {
+                    return Err(format!("-m {want}: no model of {} has this name or path, and its name '{name}' is taken", file.display()));
+                }
+                let mut a = inherited(&[]);
+                a.extend(["--alias".to_string(), name.clone(), "--model".to_string(), want.clone()]);
+                specs.push(decodrs_server::swap::ModelSpec { name: name.clone(), args: a });
+                Some(name)
+            }
+        }
+    };
+    if specs.is_empty() {
+        return Err(format!("config file {}: 'models' is empty", file.display()));
+    }
+    Ok((specs, preload))
+}
+
+/// Serve the `models:` of the config file, one loaded at a time (see `decodrs_server::swap`).
+async fn run_router(p: Parsed, models: &serde_yaml_ng::Value) {
+    let args = &p.args;
+    let cmd = Args::command();
+    let file = p.file.clone().expect("models come from a file");
+    let (specs, preload) = swap_models(&cmd, &p.matches, args, models, &file).unwrap_or_else(|e| {
+        eprintln!("error: {e}");
+        std::process::exit(2);
+    });
+    let mut api_keys = args.api_key.clone();
+    let generated_key = args.generate_api_key.then(|| decodrs_server::auth::generate_api_key().unwrap_or_else(|e| {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    }));
+    if let Some(k) = &generated_key {
+        api_keys.push(format!("generated:{k}"));
+    }
+    // the children inherit the environment but not the router's credentials
+    let env_remove = cmd.get_arguments().filter(|a| ROUTER_ONLY.contains(&a.get_id().as_str())).filter_map(|a| a.get_env()).map(|e| e.to_string_lossy().into_owned()).collect();
+    let cfg = decodrs_server::swap::SwapConfig {
+        exe: std::env::current_exe().unwrap_or_else(|e| {
+            eprintln!("error: cannot find this binary: {e}");
+            std::process::exit(1);
+        }),
+        default_model: preload.clone(),
+        models: specs,
+        load_timeout: std::time::Duration::from_secs_f64(args.model_load_timeout),
+        idle_timeout: args.model_idle_timeout.map(std::time::Duration::from_secs_f64),
+        env_remove,
+        auth: decodrs_server::auth::AuthConfig {
+            api_keys,
+            api_key_file: args.api_key_file.clone(),
+            cors_origins: args.cors_origin.clone(),
+            rate_limit_rpm: args.rate_limit_rpm,
+            max_concurrent_per_key: args.max_concurrent_per_key.map(|n| n as usize),
+        },
+    };
+    let auth_on = cfg.auth.auth_enabled();
+    let (app, swapper) = decodrs_server::swap::router(cfg).unwrap_or_else(|e| {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    });
+    eprintln!("srv  llama_server: model router for {}: {}", file.display(), swapper.names().join(", "));
+    if let Some(t) = args.model_idle_timeout {
+        eprintln!("srv  llama_server: a model unused for {t} s is unloaded");
+    }
+    // bind first: a busy port must not leave a loaded model behind
+    let addr = format!("{}:{}", args.host, args.port);
+    let listener = tokio::net::TcpListener::bind(&addr).await.unwrap_or_else(|e| {
+        eprintln!("error: cannot bind {addr}: {e}");
+        std::process::exit(1);
+    });
+    if let Some(name) = &preload {
+        if let Err(e) = swapper.load(name).await {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }
+    }
+    eprintln!("srv  llama_server: listening on http://{addr}");
+    if let Some(k) = &generated_key {
+        eprintln!("srv  llama_server: generated API key: {k}");
+    }
+    if !auth_on && !decodrs_server::auth::is_loopback(&args.host) {
+        eprintln!("srv  llama_server: warning: listening on {} without --api-key or --api-key-file: anyone who can reach this address can use the models", args.host);
+    }
+    // SIGTERM too (systemd): the loaded model is stopped before the router exits
+    let shutdown = async {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("SIGTERM handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = term.recv() => {}
+        }
+    };
+    if let Err(e) = axum::serve(listener, app).with_graceful_shutdown(shutdown).await {
+        eprintln!("server error: {e}");
+    }
+    swapper.shutdown().await;
+}
+
+/// A router's model server exits when the router is gone (killed without
+/// the chance to stop it), so no model keeps its cards.
+fn exit_with_parent() {
+    let parent = std::os::unix::process::parent_id();
+    std::thread::spawn(move || loop {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        if std::os::unix::process::parent_id() != parent {
+            eprintln!("srv  llama_server: the model router exited; stopping");
+            std::process::exit(0);
+        }
+    });
 }
 
 #[tokio::main]
 async fn main() {
-    let (args, config_file) = parse_args(normalize_args(std::env::args()));
+    let parsed = parse_args(normalize_args(std::env::args()));
+    decodrs_server::log::set_level(parsed.args.log_level.parse().expect("validated by clap"));
+    if let Some(models) = parsed.sections.get("models").cloned() {
+        if !parsed.args.router_child {
+            if parsed.args.mock {
+                eprintln!("error: --mock serves one scripted model; give 'mock: true' to the entries of 'models' instead");
+                std::process::exit(2);
+            }
+            return run_router(parsed, &models).await;
+        }
+    }
+    let Parsed { args, file: config_file, .. } = parsed;
+    if args.router_child {
+        exit_with_parent();
+    }
 
-    decodrs_server::log::set_level(args.log_level.parse().expect("validated by clap"));
     match &config_file {
         Some(p) => eprintln!("srv  llama_server: config file: {}", p.display()),
+        None if args.router_child => {}
         None => eprintln!("srv  llama_server: config file: none"),
     }
     let inkling = args.model.as_deref().is_some_and(|p| sched_ink::is_inkling(p) || sched_q3::is_qwen3(p) || sched_q4::is_qwen4(p));

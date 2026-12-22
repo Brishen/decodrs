@@ -112,7 +112,8 @@ python3 tools/convert_qwen4_nvfp4_gguf.py --hf-dir hf/nvfp4 \
   --ple-shard2 Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf --out-dir .                      # writes 21 GB
 ```
 
-All flags: [`docs/serving.md`](docs/serving.md). Running as a systemd service: [Run as a service](#run-as-a-service).
+All flags: [`docs/serving.md`](docs/serving.md). Several models behind one address, swapped on
+the request's `model`: [section 3a](docs/serving.md#3a-several-models-swapping). Running as a systemd service: [Run as a service](#run-as-a-service).
 
 ## Run as a service
 

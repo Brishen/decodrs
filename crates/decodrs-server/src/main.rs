@@ -232,7 +232,7 @@ fn want_draft(args: &Args) -> (bool, Vec<String>) {
             Ok(0) => on = false,
             Ok(1) => {}
             Ok(_) if draft_width(args) > 1 => {}
-            Ok(n) => notes.push(format!("--spec-draft-n-max {n}: one token is drafted per step (more need --backend gpu2)")),
+            Ok(n) => notes.push(format!("--spec-draft-n-max {n}: a PTQ1_0 model drafts one token per step (more need --backend gpu2); a block-quantised model's MTP head drafts up to {n}")),
             Err(_) => notes.push(format!("--spec-draft-n-max {v}: not a number, ignored")),
         }
     }
@@ -252,6 +252,13 @@ fn draft_width(args: &Args) -> usize {
     } else {
         n.min(1)
     }
+}
+
+/// Most tokens drafted per step by the MTP head of a block-quantised model
+/// (`--spec-draft-n-max`, default 8: the chain also stops at a guess the
+/// head is unsure of, see `DECODRS_MTP_GAP`).
+fn kq_draft_width(args: &Args) -> usize {
+    args.spec_draft_n_max.as_deref().and_then(|v| v.parse::<usize>().ok()).unwrap_or(decodrs_model::gpu::MAX_LOGIT_ROWS - 1).clamp(1, decodrs_model::gpu::MAX_LOGIT_ROWS - 1)
 }
 
 /// Map llama-server's multi-letter single-dash flags to long options clap
@@ -357,6 +364,12 @@ where
         }
         Err(e) => return Err(e.to_string()),
     };
+    if model.has_kq_draft_head() {
+        // a block-quantised trunk's head: chained drafts, verified in one pass
+        let n = kq_draft_width(args);
+        eprintln!("srv    load_model: MTP draft head loaded: speculative decoding 'draft-mtp', up to {n} drafted token(s) per step");
+        return with_media(decodrs_model::MtpSpec::new(model, n)?, path, args);
+    }
     if model.has_draft_head() {
         eprintln!("srv    load_model: MTP draft head loaded: speculative decoding 'draft-mtp', up to {} drafted token(s) per step", model.wide_drafts().max(1));
     } else if draft {
@@ -478,7 +491,8 @@ fn default_params(args: &Args) -> GenParams {
         p.min_p = m;
     }
     p.draft = want_draft(args).0;
-    p.draft_max = draft_width(args);
+    // each forward pass caps this at what it drafts (`Forward::max_drafts`)
+    p.draft_max = draft_width(args).max(kq_draft_width(args));
     p
 }
 

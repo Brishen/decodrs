@@ -69,7 +69,7 @@ impl NvBackend {
         let g = &a.gdn;
         let (nt, hk, hv, s) = (g.n_tok, g.hk, g.hv, g.s);
         let npre = a.pre.is_some() as usize;
-        if nt < npre + a.spec as usize || a.gate_stride < hv {
+        if nt < npre + a.spec || a.gate_stride < hv {
             return Err(Error::Shape("gdn_delta_spec: n_tok must cover the pre-roll and speculative tokens".into()));
         }
         if nt == 0 {
@@ -239,6 +239,22 @@ impl NvBackend {
         let mut idx = [0u8; 4];
         self.download_impl(rec, &mut idx)?;
         Ok(u32::from_le_bytes(idx))
+    }
+
+    /// `Backend::argmax_gap`: the arg-max record, then `select_ge` with
+    /// `delta` counting the values within it (the maximum included).
+    pub(crate) fn argmax_gap_impl(&mut self, x: View, n: usize, delta: f32) -> Result<(u32, bool)> {
+        let px = self.ptr_f32(x, n)?;
+        let top = self.argmax_launch(x, n)?;
+        let ptop = self.ptr(top, 8)?;
+        let out = self.scratch("gap_out", 8 + 2 * 8)?;
+        let pout = self.ptr(out.into(), 8 + 2 * 8)?;
+        cu!(self, (self.cu.memset_d8_async)(pout, 0, 8, std::ptr::null_mut()));
+        self.launch_1d("select_ge", n.div_ceil(32), 256, &[Arg::Ptr(px), Arg::U32(n as u32), Arg::Ptr(ptop), Arg::F32(delta), Arg::Ptr(pout), Arg::U32(2)])?;
+        let (mut t, mut c) = ([0u8; 4], [0u8; 4]);
+        self.download_impl(top, &mut t)?;
+        self.download_impl(out.into(), &mut c)?;
+        Ok((u32::from_le_bytes(t), u32::from_le_bytes(c) > 1))
     }
 
     /// A superset of the `k` best of `n` f32 at `x` (see

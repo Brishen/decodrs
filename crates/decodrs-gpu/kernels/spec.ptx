@@ -4,8 +4,9 @@
 //
 // gdn_delta_spec is gdn_delta (kernels/gdn.ptx, same arithmetic in the same
 // order, so a token costs the same bits here as there) with
-//   * p_spec = 1: the last token computes its output but does NOT update M,
-//     so the state written back is the state before it;
+//   * p_spec = n: the last n tokens compute their outputs (each from the
+//     state after the tokens before it) but the state written back is the
+//     state before the first of them;
 //   * a pre-roll token: when p_pre_alpha != 0, token 0 takes its gates from
 //     p_pre_alpha / p_pre_beta (one row of hv); the other tokens' gates are
 //     rows of p_alpha / p_beta spaced p_gstride floats apart. This is how an
@@ -63,6 +64,30 @@
 
 .extern .shared .align 16 .b8 gdns_sm[];
 
+// state[h] <- M (thread me writes column me of every row); %st2 walks.
+#macro SAVE lbl
+    mov.u64 %st2, %st;
+    shl.b32 %pm, %me, 2;
+    add.u32 %pm, %pm, %base;
+    add.u32 %u, %s, 1;
+    shl.b32 %u, %u, 2;
+#rep c 0 4
+    setp.le.u32 %p, %s, $(32 * c);
+    @%p bra $(lbl);
+#rep b 0 4
+#rep i 0 8
+    ld.shared.f32 %m$(i), [%pm];
+    add.u32 %pm, %pm, %u;
+#endrep
+#rep i 0 8
+    st.global.f32 [%st2], %m$(i);
+    add.u64 %st2, %st2, %wbytes;
+#endrep
+#endrep
+#endrep
+$(lbl):
+#endmacro
+
 .visible .entry gdn_delta_spec(
     .param .u64 p_qkv, .param .u64 p_alpha, .param .u64 p_beta,
     .param .u64 p_dt, .param .u64 p_a, .param .u64 p_state, .param .u64 p_out,
@@ -76,7 +101,7 @@
     .reg .f32 %nqr, %nkr, %nv, %nbeta, %nalpha, %alpha;
     .reg .f32 %m<8>, %kk<8>, %qq<8>, %dk<4>, %dq<4>;
     .reg .b32 %base, %pm, %pk, %pq, %pr, %row;
-    .reg .b64 %a, %off, %st, %qrow, %wbytes;
+    .reg .b64 %a, %off, %st, %st2, %qrow, %wbytes;
     .reg .f32 %f, %ft, %kr, %qr, %v, %sq, %sk, %skq, %scq, %sck, %kq;
     .reg .f32 %dt, %av, %beta, %eg, %dk, %dq, %d, %c, %o, %eps, %mji;
 
@@ -161,6 +186,12 @@ L_loaded:
     mov.u32 %tk, 0;
     #FETCH %tk
 L_tok:
+    // the carried state is the one before the first speculative token
+    setp.ne.u32 %p, %tk, %nupd;
+    @%p bra L_nosave;
+    #SAVE L_saved_mid
+    bar.sync 0;
+L_nosave:
     mov.f32 %qr, %nqr;
     mov.f32 %kr, %nkr;
     mov.f32 %v, %nv;
@@ -273,9 +304,8 @@ L_p1_done:
     st.global.f32 [%a], %o;
 
     // ---- pass 2: M[me,i] = eg*M[me,i] + (d*sck) * k_i ----------------------
-    // (not for a speculative last token: M stays the state before it)
-    setp.ge.u32 %p, %tk, %nupd;
-    @%p bra L_p2_done;
+    // (speculative tokens too: the next one reads it; only the write-back
+    // stops at the first of them)
     mul.f32 %c, %d, %sck;
 #rep c 0 $(128 / 8)
     setp.le.u32 %p, %s, $(8 * c);
@@ -299,27 +329,10 @@ L_p2_done:
     setp.lt.u32 %p, %tk, %ntok;
     @%p bra L_tok;
 
-    // ---- state[h] <- M ------------------------------------------------------
-    mul.wide.u32 %wbytes, %s, 4;
-    shl.b32 %pm, %me, 2;
-    add.u32 %pm, %pm, %base;
-    add.u32 %u, %s, 1;
-    shl.b32 %u, %u, 2;
-#rep c 0 4
-    setp.le.u32 %p, %s, $(32 * c);
+    // ---- state[h] <- M, when no token was speculative --------------------
+    setp.ne.u32 %p, %nupd, %ntok;
     @%p bra L_saved;
-#rep b 0 4
-#rep i 0 8
-    ld.shared.f32 %m$(i), [%pm];
-    add.u32 %pm, %pm, %u;
-#endrep
-#rep i 0 8
-    st.global.f32 [%st], %m$(i);
-    add.u64 %st, %st, %wbytes;
-#endrep
-#endrep
-#endrep
-L_saved:
+    #SAVE L_saved
     ret;
 }
 

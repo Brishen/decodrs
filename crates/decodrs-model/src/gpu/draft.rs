@@ -224,6 +224,9 @@ const Q6_MATS: [(&str, bool); 6] =
 /// implementation can load.
 pub(super) fn mtp_bytes(g: &GgufFile, hp: &Hparams) -> Option<(usize, usize)> {
     let il = mtp_block(g, hp).ok()??;
+    if g.tensor("token_embd.weight").is_some_and(|t| t.ggml_type != ggml_type::PTQ1_0) {
+        return super::mtp_kq::head_bytes(g, hp, il);
+    }
     let mut fixed = 0usize;
     for (name, split) in Q6_MATS {
         let t = g.tensor(&mtp_name(il, name))?;
@@ -516,7 +519,7 @@ impl<B: Backend> GpuModel<B> {
                             gdn: GdnArgs { qkv: d.cv, alpha, beta, dt_bias: g.dt_bias, a: g.a, state: g.s_state, out: d.go, n_tok: rows, hk: nk, hv: nv, s: dd, eps },
                             gate_stride: stride,
                             pre: d.lag.then_some(pre),
-                            spec,
+                            spec: spec as usize,
                         })
                     );
                     let go = d.go.add_f32(npre * value_dim);
@@ -606,7 +609,7 @@ impl<B: Backend> GpuModel<B> {
                 gdn: GdnArgs { qkv: d.cv, alpha: old_g, beta: old_g, dt_bias: g.dt_bias, a: g.a, state: g.s_state, out: d.go, n_tok: 1, hk: nk, hv: nv, s: dd, eps: hp.f_norm_rms_eps },
                 gate_stride: 2 * nv,
                 pre: Some(pre),
-                spec: false,
+                spec: 0,
             })?;
         }
         d.lag = false;

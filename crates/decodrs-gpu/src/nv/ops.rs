@@ -693,6 +693,11 @@ impl Backend for NvBackend {
         self.argmax_impl(x, n)
     }
 
+    fn argmax_gap(&mut self, x: View, n: usize, delta: f32) -> Result<(u32, bool)> {
+        self.enter()?;
+        self.argmax_gap_impl(x, n, delta)
+    }
+
     fn attention_pair(&mut self, a: &AttnArgs) -> Result<()> {
         self.enter()?;
         self.attention_pair_impl(a)

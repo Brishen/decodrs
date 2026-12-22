@@ -88,7 +88,7 @@ use std::time::Instant;
 use decodrs_api::{Forward, Logits, SnapshotId};
 use decodrs_gguf::{ggml_type, GgufFile, TensorInfo};
 use decodrs_gpu::qmat::QFmt;
-use decodrs_gpu::{AttnArgs, Backend, Buf, DType, GdnArgs, NormKind, PtqMat, QLinear, QMat, View};
+use decodrs_gpu::{AttnArgs, Backend, Buf, DType, GdnArgs, GdnSpecArgs, NormKind, PtqMat, QLinear, QMat, View};
 
 use crate::cpu::TraceItem;
 use crate::hparams::{Hparams, ModelError};
@@ -97,6 +97,7 @@ pub mod batch;
 mod batch_pass;
 mod batch_seq;
 mod draft;
+mod mtp_kq;
 // multi-sequence serving: the batched decode pass experiment
 pub mod multi;
 mod wide;
@@ -550,14 +551,13 @@ pub struct GpuModel<B: Backend> {
     dec: draft::Decode,
     /// the MTP draft head
     mtp: Option<draft::Mtp>,
+    /// the MTP draft head of a block-quantised trunk
+    kq: Option<mtp_kq::KqHead>,
     /// the wide pass's buffers and bookkeeping (`GpuOptions::wide`)
     wide: Option<wide::Wide>,
     /// every matrix is PTQ1_0 (else block-quantised, and only the general
     /// pass runs)
     ptq: bool,
-    /// one layer's conv window and delta-net state, for the speculative rows
-    /// of [`GpuModel::eval_spec`] (allocated on first use)
-    spec_state: Option<Buf>,
     /// rope position minus KV position of the tokens to come: an image of
     /// `nx x ny` tokens takes `nx * ny` positions of the cache but advances
     /// the rope position by `max(nx, ny)` (M-RoPE)
@@ -918,9 +918,6 @@ impl<B: Backend> GpuModel<B> {
         if !ptq && QFmt::from_ggml(te.ggml_type).is_none() {
             return unsupported(format!("token_embd.weight: type {} (the device forward pass takes PTQ1_0 or a block-quantised format)", decodrs_gguf::type_name(te.ggml_type)));
         }
-        if !ptq && mtp_il.is_some() {
-            return unsupported("an MTP draft head on block-quantised weights".into());
-        }
         // a block-quantised table is read on the host: a few rows per pass
         let (embd, host_embd) = if mtp_il.is_some() || !ptq {
             (None, Some(te.clone()))
@@ -1052,14 +1049,19 @@ impl<B: Backend> GpuModel<B> {
             (None, Some(_)) if te.dims == [e as u64, hp.n_vocab as u64] => ld.stack_q(&["token_embd.weight".to_string()], &[te], e)?,
             _ => ld.stack(&["output.weight".to_string()], e, &[hp.n_vocab])?,
         };
+        // the draft head of a block-quantised trunk: its matrices as they are
+        let kq = match mtp_il {
+            Some(il) if !ptq => Some(mtp_kq::KqHead::load(&mut ld, il, opts.n_ctx)?),
+            _ => None,
+        };
         let mut weights = ld.weights;
         let mtp = match mtp_il {
-            Some(il) => {
+            Some(il) if ptq => {
                 let (m, w) = draft::Mtp::load(&mut be, &g, &hp, il, opts.n_ctx)?;
                 weights += w;
                 Some(m)
             }
-            None => None,
+            _ => None,
         };
         let mut dec = draft::Decode::new(&mut be, &hp).map_err(dev)?;
         // the decode, draft and wide passes are written for PTQ1_0 weights
@@ -1101,9 +1103,9 @@ impl<B: Backend> GpuModel<B> {
             chunk_capacity,
             dec,
             mtp,
+            kq,
             wide,
             ptq,
-            spec_state: None,
             rope_off: 0,
             cs_override: None,
             embd_ready: false,
@@ -1252,11 +1254,25 @@ impl<B: Backend> GpuModel<B> {
     /// `slots.logits` (at most [`MAX_LOGIT_ROWS`]). `spec`: the last `spec`
     /// tokens are speculative: they are evaluated (and their keys and values
     /// stored) but the recurrent state is left as it is after the others
-    /// (their recurrence runs on `spec_state`, which must then be allocated).
+    /// (`Backend::gdn_delta_spec` / `conv_silu_spec` carry the state after the others).
+    /// With a block-quantised trunk's draft head, the head's KV rows follow.
     fn forward(&mut self, tokens: &[u32], logit_rows: usize, spec: usize, trace: Option<&mut (dyn FnMut(TraceItem<'_>) + '_)>) -> DevResult<()> {
+        if self.kq.is_none() {
+            return self.forward_trunk(tokens, logit_rows, spec, trace);
+        }
+        let image = self.embd_ready;
+        if image {
+            self.kq_keep_input(tokens.len())?;
+        }
+        let cs = self.cs_override.unwrap_or_else(|| self.rope.at_f32((self.n_past as i64 + self.rope_off) as usize * self.hp.n_rot));
+        self.forward_trunk(tokens, logit_rows, spec, trace)?;
+        self.kq_after_pass(tokens, self.n_past, tokens.len() - spec, cs, image)
+    }
+
+    fn forward_trunk(&mut self, tokens: &[u32], logit_rows: usize, spec: usize, trace: Option<&mut (dyn FnMut(TraceItem<'_>) + '_)>) -> DevResult<()> {
         self.touch_state();
-        debug_assert!(logit_rows <= MAX_LOGIT_ROWS.min(tokens.len()) && spec < tokens.len() && (spec == 0 || self.spec_state.is_some()));
-        let GpuModel { be, hp, layers, slots: s, prof, embd, host_embd, gguf, embd_fold, rope, out_norm, output, n_past, spec_state, rope_off, cs_override, embd_ready, .. } = self;
+        debug_assert!(logit_rows <= MAX_LOGIT_ROWS.min(tokens.len()) && spec < tokens.len());
+        let GpuModel { be, hp, layers, slots: s, prof, embd, host_embd, gguf, embd_fold, rope, out_norm, output, n_past, rope_off, cs_override, embd_ready, .. } = self;
         let embd_ready = std::mem::take(embd_ready);
         let nc = tokens.len() - spec;
         let n = tokens.len();
@@ -1326,13 +1342,11 @@ impl<B: Backend> GpuModel<B> {
                     }
                     r.emit(l, "beta", be_, nv)?;
                     r.emit(l, "alpha", al, nv)?;
-                    op!("conv_silu", conv_silu(qkv, g.conv_state, g.conv, cv, nc, conv_dim, hp.ssm_d_conv));
-                    if let (true, Some(ss)) = (spec > 0, *spec_state) {
-                        // the speculative rows continue from a copy of the window
-                        let cs = ss.at_f32(0);
-                        r.be.copy(g.conv_state, cs, hp.conv_state_len() * 4)?;
-                        r.be.conv_silu(qkv.add_f32(nc * conv_dim), cs, g.conv, cv.add_f32(nc * conv_dim), spec, conv_dim, hp.ssm_d_conv)?;
-                        r.tick("conv_silu")?;
+                    if spec > 0 {
+                        // all rows in one launch, the window carried after the committed ones
+                        op!("conv_silu", conv_silu_spec(None, qkv, g.conv_state, g.conv, cv, n, conv_dim, hp.ssm_d_conv, nc));
+                    } else {
+                        op!("conv_silu", conv_silu(qkv, g.conv_state, g.conv, cv, nc, conv_dim, hp.ssm_d_conv));
                     }
                     if r.trace.is_some() {
                         let y = r.be.download_f32(cv, n * conv_dim)?;
@@ -1347,16 +1361,13 @@ impl<B: Backend> GpuModel<B> {
                         let v: Vec<f32> = y.chunks_exact(conv_dim).flat_map(|row| row[2 * key_dim..].iter().copied()).collect();
                         r.emit_host(l, "v_conv_predelta", &v);
                     }
-                    op!(
-                        "gdn_delta",
-                        gdn_delta(&GdnArgs { qkv: cv, alpha: al, beta: be_, dt_bias: g.dt_bias, a: g.a, state: g.s_state, out: go, n_tok: nc, hk: nk, hv: nv, s: d, eps })
-                    );
-                    if let (true, Some(ss)) = (spec > 0, *spec_state) {
-                        let st = ss.at_f32(hp.conv_state_len());
-                        r.be.copy(g.s_state, st, hp.gdn_state_len() * 4)?;
-                        let a = GdnArgs { qkv: cv.add_f32(nc * conv_dim), alpha: al.add_f32(nc * nv), beta: be_.add_f32(nc * nv), dt_bias: g.dt_bias, a: g.a, state: st, out: go.add_f32(nc * value_dim), n_tok: spec, hk: nk, hv: nv, s: d, eps };
-                        r.be.gdn_delta(&a)?;
-                        r.tick("gdn_delta")?;
+                    let gdn = GdnArgs { qkv: cv, alpha: al, beta: be_, dt_bias: g.dt_bias, a: g.a, state: g.s_state, out: go, n_tok: n, hk: nk, hv: nv, s: d, eps };
+                    if spec > 0 {
+                        // the speculative rows run on in the same launch; the
+                        // state written back is the one after the committed rows
+                        op!("gdn_delta", gdn_delta_spec(&GdnSpecArgs { gdn, gate_stride: nv, pre: None, spec }));
+                    } else {
+                        op!("gdn_delta", gdn_delta(&gdn));
                     }
                     r.emit(l, "gdn_output", go, value_dim)?;
                     let regroup = g.grouped.then_some((d, nk, nv / nk));
@@ -1401,10 +1412,21 @@ impl<B: Backend> GpuModel<B> {
                     let row = p0 * kv_w * 2;
                     op!("store_f16", store_f16(kn, View { buf: a.k_cache.buf, off: a.k_cache.off + row }, n * kv_w));
                     op!("store_f16", store_f16(v, View { buf: a.v_cache.buf, off: a.v_cache.off + row }, n * kv_w));
-                    op!(
-                        "attention",
-                        attention(&AttnArgs { q: qn, k_cache: a.k_cache, v_cache: a.v_cache, out: ao, n_tok: n, n_kv: p0 + n, n_head: nh, n_head_kv: nkv, hd, scale: 1.0 / (hd as f32).sqrt() })
-                    );
+                    let at = AttnArgs { q: qn, k_cache: a.k_cache, v_cache: a.v_cache, out: ao, n_tok: n, n_kv: p0 + n, n_head: nh, n_head_kv: nkv, hd, scale: 1.0 / (hd as f32).sqrt() };
+                    if spec > 0 {
+                        // a verification pass: its queries two at a time, each
+                        // pair reading the cache once (a one-row launch per
+                        // query reads it n times), each query as a one-token
+                        // pass computes it
+                        let w = nh * hd;
+                        for t in (0..n).step_by(2) {
+                            let nt = (n - t).min(2);
+                            r.be.attention_pair(&AttnArgs { q: qn.add_f32(t * w), out: ao.add_f32(t * w), n_tok: nt, n_kv: p0 + t + nt, ..at })?;
+                        }
+                        r.tick("attention")?;
+                    } else {
+                        op!("attention", attention(&at));
+                    }
                     r.emit(l, "attn_pregate", ao, attn_w)?;
                     op!("sigmoid_mul", sigmoid_mul(qf.add_f32(hd), 2 * hd, ao, ao, n * nh, hd));
                     r.emit(l, "attn_gated", ao, attn_w)?;
@@ -1488,10 +1510,6 @@ impl<B: Backend> GpuModel<B> {
         }
         if let Some(bad) = tokens.iter().find(|t| **t as usize >= self.hp.n_vocab).filter(|_| !self.embd_ready) {
             return Err(format!("token id {bad} out of range (n_vocab {})", self.hp.n_vocab));
-        }
-        if spec > 0 && self.spec_state.is_none() {
-            let n = self.hp.conv_state_len() + self.hp.gdn_state_len();
-            self.spec_state = Some(self.be.alloc(n * 4).map_err(|e| e.to_string())?);
         }
         let r = self.flush().and_then(|_| {
             self.check_snapshots(&tokens[..tokens.len() - spec]);
@@ -1739,6 +1757,9 @@ impl<B: Backend + Send> Forward for GpuModel<B> {
             m.rows = 0;
             m.ahead = None;
         }
+        if let Some(k) = self.kq.as_mut() {
+            k.forget();
+        }
         self.n_past = 0;
         self.rope_off = 0;
         self.history.clear();
@@ -1793,6 +1814,9 @@ impl<B: Backend + Send> Forward for GpuModel<B> {
         if let Some(m) = self.mtp.as_mut() {
             m.rows = s.tokens.len();
             m.ahead = None;
+        }
+        if let Some(k) = self.kq.as_mut() {
+            k.forget();
         }
         self.n_past = s.tokens.len();
         self.rope_off = s.rope_off;

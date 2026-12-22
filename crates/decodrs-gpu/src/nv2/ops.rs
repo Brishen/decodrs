@@ -410,4 +410,11 @@ impl Backend for Nv2Backend {
         self.cur = d;
         self.nv[d].argmax(x, n)
     }
+
+    fn argmax_gap(&mut self, x: View, n: usize, delta: f32) -> Result<(u32, bool)> {
+        let d = self.pick(x)?;
+        let x = self.rd(d, x, n * 4)?;
+        self.cur = d;
+        self.nv[d].argmax_gap(x, n, delta)
+    }
 }

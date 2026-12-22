@@ -42,6 +42,8 @@ use std::hash::{Hash, Hasher};
 /// Shorter sequences are launched directly (a graph launch costs about as
 /// much as a few kernel launches).
 const MIN_GRAPH: usize = 4;
+/// Launches per graph at most: a pass longer than this goes out in pieces.
+const CHUNK: usize = 256;
 /// Instantiated graphs kept (by sequence of kernels and shapes); the least
 /// recently replayed goes first.
 const CACHE_MAX: usize = 64;
@@ -68,6 +70,8 @@ pub struct Replay {
     paused: bool,
     /// flushes of a sequence before it gets a graph (`DECODRS_PASS_REPLAY_SEEN`, else [`SEEN_BEFORE_GRAPH`])
     seen_before: u32,
+    /// launches per graph at most (`DECODRS_PASS_REPLAY_CHUNK`, else [`CHUNK`]; 0: a whole pass)
+    chunk: usize,
     pub stats: ReplayStats,
 }
 
@@ -101,7 +105,7 @@ impl Replay {
     /// counts on stderr every `n` flushes, for servers).
     pub fn new() -> Replay {
         let env = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u64>().ok());
-        Replay { log_every: env("DECODRS_PASS_REPLAY_LOG").unwrap_or(0), seen_before: env("DECODRS_PASS_REPLAY_SEEN").map_or(SEEN_BEFORE_GRAPH, |v| v.max(1) as u32), ..Replay::default() }
+        Replay { log_every: env("DECODRS_PASS_REPLAY_LOG").unwrap_or(0), seen_before: env("DECODRS_PASS_REPLAY_SEEN").map_or(SEEN_BEFORE_GRAPH, |v| v.max(1) as u32), chunk: env("DECODRS_PASS_REPLAY_CHUNK").map_or(CHUNK, |v| v as usize), ..Replay::default() }
     }
 }
 
@@ -165,7 +169,13 @@ impl NvBackend {
         }
         self.func(name)?;
         let l = Launch::new(name, grid, block, smem, args);
-        self.replay.as_mut().unwrap().pending.push(l);
+        let rep = self.replay.as_mut().unwrap();
+        rep.pending.push(l);
+        // a long pass goes out in pieces: the device starts on one while the
+        // next is recorded (one graph of a whole pass waits for all of it)
+        if rep.chunk > 0 && rep.pending.len() >= rep.chunk {
+            self.flush_deferred()?;
+        }
         Ok(true)
     }
 

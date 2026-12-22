@@ -144,6 +144,15 @@ impl Mat {
     }
 }
 
+/// The device dtype of a 16-bit GGUF type (kept as it is), `None` for others.
+fn half_dtype(t: u32) -> Option<DType> {
+    match t {
+        ggml_type::F16 => Some(DType::F16),
+        ggml_type::BF16 => Some(DType::BF16),
+        _ => None,
+    }
+}
+
 /// f32 values as f16 bytes.
 fn f16_bytes(w: &[f32]) -> Vec<u8> {
     w.iter().flat_map(|v| decodrs_gpu::host::f32_to_f16(*v).to_le_bytes()).collect()
@@ -269,6 +278,14 @@ impl<B: Backend + Qwen3Ops> VisionModel<B> {
         let dense = !vision_q8();
         let q8 = |be: &mut B, name: &str, rows: usize, cols: usize, row0: usize, n: usize| -> Result<Mat, ModelError> {
             let t = tensor(&g, name)?;
+            // a 16-bit matrix (a BF16 / F16 mmproj) as it is
+            if let Some(dt) = half_dtype(t.ggml_type) {
+                if t.dims != [cols as u64, rows as u64] {
+                    return Err(ModelError::Unsupported(format!("{name}: dims {:?}, expected [{cols}, {rows}]", t.dims)));
+                }
+                let bytes = &g.tensor_bytes(t)[row0 * cols * 2..(row0 + n) * cols * 2];
+                return be.q3_load_half(dt, &[bytes], cols, false).map(Mat::Half).map_err(dev);
+            }
             let fmt = QFmt::from_ggml(t.ggml_type).ok_or_else(|| ModelError::Unsupported(format!("{name}: type {}", decodrs_gguf::type_name(t.ggml_type))))?;
             if t.dims != [cols as u64, rows as u64] {
                 return Err(ModelError::Unsupported(format!("{name}: dims {:?}, expected [{cols}, {rows}]", t.dims)));
@@ -290,15 +307,22 @@ impl<B: Backend + Qwen3Ops> VisionModel<B> {
             let up = {
                 let name = n("ffn_up.weight");
                 let t = tensor(&g, &name)?;
-                let fmt = QFmt::from_ggml(t.ggml_type).ok_or_else(|| ModelError::Unsupported(format!("{name}: type {}", decodrs_gguf::type_name(t.ggml_type))))?;
                 if t.dims != [e as u64, ff as u64] {
                     return Err(ModelError::Unsupported(format!("{name}: dims {:?}", t.dims)));
                 }
-                if dense {
+                let fmt = QFmt::from_ggml(t.ggml_type);
+                if let Some(dt) = half_dtype(t.ggml_type) {
+                    let mut bytes = g.tensor_bytes(t).to_vec();
+                    bytes.resize(n_ff_pad * e * 2, 0);
+                    Mat::Half(be.q3_load_half(dt, &[&bytes], e, false).map_err(dev)?)
+                } else if fmt.is_none() {
+                    return Err(ModelError::Unsupported(format!("{name}: type {}", decodrs_gguf::type_name(t.ggml_type))));
+                } else if dense {
                     let mut w = g.dequantize_f32(t)?;
                     w.resize(n_ff_pad * e, 0.0);
                     Mat::Half(be.q3_load_half(DType::F16, &[&f16_bytes(&w)], e, false).map_err(dev)?)
                 } else {
+                    let fmt = fmt.unwrap();
                     let mut bytes = g.tensor_bytes(t).to_vec();
                     bytes.resize(fmt.mat_bytes(n_ff_pad, e, 1), 0);
                     Mat::Q(be.load_qmat(fmt, &bytes, n_ff_pad, e, 1, None).map_err(dev)?)
@@ -311,10 +335,9 @@ impl<B: Backend + Qwen3Ops> VisionModel<B> {
                 if t.dims != [ff as u64, e as u64] {
                     return Err(ModelError::Unsupported(format!("{name}: dims {:?}", t.dims)));
                 }
-                let (dt, src): (DType, std::borrow::Cow<[u8]>) = match t.ggml_type {
-                    ggml_type::F16 => (DType::F16, g.tensor_bytes(t).into()),
-                    ggml_type::BF16 => (DType::BF16, g.tensor_bytes(t).into()),
-                    _ => (DType::F16, f16_bytes(&g.dequantize_f32(t)?).into()),
+                let (dt, src): (DType, std::borrow::Cow<[u8]>) = match half_dtype(t.ggml_type) {
+                    Some(dt) => (dt, g.tensor_bytes(t).into()),
+                    None => (DType::F16, f16_bytes(&g.dequantize_f32(t)?).into()),
                 };
                 let mut bytes = vec![0u8; e * n_ff_pad * 2];
                 for r in 0..e {

@@ -200,14 +200,14 @@ pub(super) fn half_layer<B: Backend>(r: &mut Run<'_, '_, B>, hp: &Hparams, layer
             r.be.gdn_in(&GdnIn { w: &g.qkvz.w(), x: xin, q: new_q, z: hf.z, conv_dim, h: hf.h, e, dense: &dense, conv_x: q0, conv_rows: rows, pre: None, state: conv_state, kernel: g.conv, cv: hf.cv, ks: hp.ssm_d_conv, n_keep: fold, n_tok: n })?;
             let gdn = GdnArgs { qkv: hf.cv, alpha: g0, beta: g0.add_f32(nv), dt_bias: g.dt_bias, a: g.a, state: s_state, out: hf.go, n_tok: rows, hk: nk, hv: nv, s: dd, eps };
             if c.c0 == 0 {
-                r.be.gdn_delta_spec(&GdnSpecArgs { gdn, gate_stride: 2 * nv, pre: None, spec: n == 2 })?;
+                r.be.gdn_delta_spec(&GdnSpecArgs { gdn, gate_stride: 2 * nv, pre: None, spec: (n == 2) as usize })?;
             } else {
                 // fold what is committed, then run on from a copy of the state
-                r.be.gdn_delta_spec(&GdnSpecArgs { gdn: GdnArgs { n_tok: fold, ..gdn }, gate_stride: 2 * nv, pre: None, spec: false })?;
+                r.be.gdn_delta_spec(&GdnSpecArgs { gdn: GdnArgs { n_tok: fold, ..gdn }, gate_stride: 2 * nv, pre: None, spec: 0 })?;
                 r.be.copy(s_state, w.scratch.into(), hp.gdn_state_len() * 4)?;
                 let g1 = g0.add_f32(fold * 2 * nv);
                 let rest = GdnArgs { qkv: hf.cv.add_f32(fold * conv_dim), alpha: g1, beta: g1.add_f32(nv), state: w.scratch.into(), out: hf.go.add_f32(fold * value_dim), n_tok: rows - fold, ..gdn };
-                r.be.gdn_delta_spec(&GdnSpecArgs { gdn: rest, gate_stride: 2 * nv, pre: None, spec: false })?;
+                r.be.gdn_delta_spec(&GdnSpecArgs { gdn: rest, gate_stride: 2 * nv, pre: None, spec: 0 })?;
             }
             let go = hf.go.add_f32((c.lag + c.c0) * value_dim);
             let regroup = g.grouped.then_some((dd, nk, nv / nk));

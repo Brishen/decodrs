@@ -55,6 +55,12 @@ impl<B: Backend + Send, C: Backend + Send> ImageEval for crate::DraftPair<B, C> 
     }
 }
 
+impl<B: Backend + Send> ImageEval for crate::MtpSpec<B> {
+    fn eval_image_rows(&mut self, img: &ImageEmbd, i0: usize, ids: &[u32], want_logits: bool, _pad: u32) -> Result<Option<Vec<f32>>, String> {
+        crate::MtpSpec::eval_image_rows(self, img, i0, ids, want_logits)
+    }
+}
+
 /// The text tokens around an image.
 #[derive(Clone, Copy, Debug)]
 pub struct MediaTokens {

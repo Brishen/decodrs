@@ -157,7 +157,11 @@ impl CpuMtp {
                 }
                 t.clone()
             }
-            None => return Err(ModelError::Unsupported("MTP block without nextn.embed_tokens (shared latent table)".into())),
+            // a Hadamard-latent trunk table would need its inverse fold first
+            None if hp.hadamard.as_ref().is_some_and(|h| h.inverse_weight_names.contains("token_embd.weight")) => {
+                return Err(ModelError::Unsupported("MTP block without nextn.embed_tokens (shared latent table)".into()))
+            }
+            None => g.tensor("token_embd.weight").ok_or_else(|| ModelError::MissingTensor("token_embd.weight".into()))?.clone(),
         };
         let head_norm = match g.tensor(&n("nextn.shared_head_norm.weight")) {
             Some(_) => vec_f32(&n("nextn.shared_head_norm.weight"), e)?,

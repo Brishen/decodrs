@@ -287,18 +287,24 @@ Four PNGs (`crates/decodrs-model/tests/fixtures/gliese27v`), "Describe this imag
 | 500x333 (160) | 1.05 s / 39.4 tok/s | 0.83 s / 67.9 tok/s |
 | 64x64 (9) | 0.94 s / 39.5 tok/s | 0.64 s / 64.3 tok/s |
 
-The encoder takes 167 ms for 384 image tokens. Logprobs match llama-server's within its own spread when
+The encoder takes 72 ms for 384 image tokens (attention on the tensor cores with two-part f16 operands). Logprobs match llama-server's within its own spread when
 only its encoder moves from CUDA to the CPU (`tests/gliese27_vision.rs`); the draft model does not see the
 image (it drafts after `<|image_pad|>` tokens) and still speeds captions up. Remote image URLs are not fetched.
 
-Images work with `-np > 1` too: one encoder (on the first GPU) and one store of encoded images serve every
-slot and every card. 8 concurrent image requests (the four images twice, 128 tokens each, `-np 8 -c 8192`):
+Images work with `-np > 1` too: an encoder on every card (`DECODRS_VISION_ENCODERS=1` for one) and one
+store of encoded images serve every slot and every card. Clients each sending a new image (128 tokens each,
+prompt cache on, `--backend gpu2 --placement replica -np 8 -c 8192`), first token median / max:
 
-| Setup | Aggregate | First token |
+| Clients | Aggregate | First token |
 |---|---|---|
-| 2x RTX 3090, `--backend gpu2 --placement replica` | 120 tok/s | 0.9 - 4.4 s |
-| 2x RTX 3090, `--backend gpu2 --placement split` | 77 tok/s | 1.3 - 9.0 s |
-| 1x RTX 3090 | 70 tok/s | 1.6 - 9.6 s |
+| 1 | 32 tok/s | 0.55 s |
+| 4 | 104 tok/s | 0.88 / 0.99 s |
+| 8 | 152 tok/s | 1.30 / 2.48 s |
+| 16 | 216 tok/s | 2.11 / 4.11 s |
+
+(One encoder with all-f32 attention, as first written: 175 tok/s and 3.19 / 6.39 s at 16 clients.) Most of
+what remains is the language model reading the image tokens; an image sent again skips the encoder and,
+with its prompt, the prefill (first token 0.05 - 0.3 s).
 
 ### Several requests at once (Qwen3.5-27B Q5_K_M, 2026-12-21)
 

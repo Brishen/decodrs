@@ -144,6 +144,32 @@ pub struct Nv2Backend {
     pub(crate) busy: Vec<(usize, u32, usize, usize, usize)>,
     /// trace only: time and target of the previous output declaration
     pub(crate) last: (std::time::Instant, u32, usize, usize, usize),
+    /// use explicit portable pinned-host full-duplex staging in `all_reduce_add`
+    /// (`DECODRS_NV2_AR_HOST=0/1`, defaults to `!direct_peer`)
+    pub(crate) ar_host_mode: bool,
+    /// per-device receive scratch for `all_reduce_add`: `(buf, cap_bytes)`
+    pub(crate) ar_dev: [Option<(Buf, usize)>; 2],
+    /// per-device f16 send scratch for pipelined large-payload `all_reduce_add`
+    pub(crate) ar_send: [Option<(Buf, usize)>; 2],
+    /// use 4-chunk pipelined f16 host-staged exchange for large payloads (`> 512 KiB`)
+    /// (`DECODRS_NV2_AR_F16=0/1`, default `1`)
+    pub(crate) ar_f16_mode: bool,
+    /// portable pinned host staging buffers for `all_reduce_add` (raw ptrs as `usize` to stay `Send`)
+    pub(crate) ar_host: [usize; 2],
+    pub(crate) ar_host_cap: usize,
+    /// event handles (`CUevent` as `usize`, `0` = none) firing when the peer's
+    /// HtoD finishes reading `ar_host[d]`
+    pub(crate) ar_host_free: [usize; 2],
+    /// use zero-copy mapped pinned-host single-kernel all-reduce for small payloads
+    /// (`DECODRS_NV2_AR_MAPPED=0/1`, default `1`)
+    pub(crate) ar_mapped_mode: bool,
+    /// portable device-mapped pinned host buffer for `all_reduce_add_mapped`
+    pub(crate) ar_mapped_host: usize,
+    pub(crate) ar_mapped_dev: [u64; 2],
+    pub(crate) ar_mapped_seq: u32,
+    /// true while paired `all_reduce_add_mapped` launches are sitting in deferred
+    /// pass-replay queues and MUST be flushed on both GPUs together before any sync/copy
+    pub(crate) pending_mapped_ar: bool,
 }
 
 impl Nv2Backend {
@@ -175,16 +201,55 @@ impl Nv2Backend {
         let open = |device: i32| NvBackend::with_options(NvOptions { device, ..opts.nv.clone() });
         let mut a = open(opts.devices[0])?;
         let mut b = open(opts.devices[1])?;
-        if !std::env::var("DECODRS_NV2_NO_P2P").is_ok_and(|v| v == "1") {
+        let direct_peer = if !std::env::var("DECODRS_NV2_NO_P2P").is_ok_and(|v| v == "1") {
             let direct = a.enable_peer(b.raw_ctx())? & b.enable_peer(a.raw_ctx())?;
             if std::env::var("DECODRS_NV2_TRACE").is_ok_and(|v| v == "1") {
                 eprintln!("nv2: direct device-to-device copies: {direct}");
             }
-        }
+            direct
+        } else {
+            false
+        };
+        let ar_host_mode = match std::env::var("DECODRS_NV2_AR_HOST").as_deref() {
+            Ok("1") => true,
+            Ok("0") => false,
+            _ => !direct_peer,
+        };
+        let ar_mapped_mode = !std::env::var("DECODRS_NV2_AR_MAPPED").is_ok_and(|v| v == "0");
+        let ar_f16_mode = !std::env::var("DECODRS_NV2_AR_F16").is_ok_and(|v| v == "0");
         if !(0.0..=1.0).contains(&opts.split) {
             return Err(Error::Shape(format!("nv2: split {} is not a fraction", opts.split)));
         }
-        Ok(Nv2Backend { nv: [a, b], bufs: Vec::new(), opts, cur: 0, hint: None, place: 0, affinity: HashMap::new(), unread: Vec::new(), taint: None, last_was_wr: false, stats: Nv2Stats::default(), segs: Vec::new(), trace: std::env::var("DECODRS_NV2_TRACE").is_ok_and(|v| v == "1"), async_copy: !std::env::var("DECODRS_NV2_SYNC_COPY").is_ok_and(|v| v == "1"), busy: Vec::new(), last: (std::time::Instant::now(), 0, 0, 0, 0) })
+        Ok(Nv2Backend {
+            nv: [a, b],
+            bufs: Vec::new(),
+            opts,
+            cur: 0,
+            hint: None,
+            place: 0,
+            affinity: HashMap::new(),
+            unread: Vec::new(),
+            taint: None,
+            last_was_wr: false,
+            stats: Nv2Stats::default(),
+            segs: Vec::new(),
+            trace: std::env::var("DECODRS_NV2_TRACE").is_ok_and(|v| v == "1"),
+            async_copy: !std::env::var("DECODRS_NV2_SYNC_COPY").is_ok_and(|v| v == "1"),
+            busy: Vec::new(),
+            last: (std::time::Instant::now(), 0, 0, 0, 0),
+            ar_host_mode,
+            ar_dev: [None, None],
+            ar_send: [None, None],
+            ar_f16_mode,
+            ar_host: [0, 0],
+            ar_host_cap: 0,
+            ar_host_free: [0, 0],
+            ar_mapped_mode,
+            ar_mapped_host: 0,
+            ar_mapped_dev: [0, 0],
+            ar_mapped_seq: 0,
+            pending_mapped_ar: false,
+        })
     }
 
     /// Static facts about device `d` (0 or 1).
@@ -205,6 +270,9 @@ impl Nv2Backend {
     /// each card defers its own launches; a cross-card copy drains both
     /// cards first, which flushes both recorders in stream order.
     pub fn set_pass_replay(&mut self, on: bool) -> crate::Result<()> {
+        if self.pending_mapped_ar {
+            self.flush_both()?;
+        }
         for nv in self.nv.iter_mut() {
             nv.set_pass_replay(on)?;
         }
@@ -261,6 +329,21 @@ impl Nv2Backend {
             }
         }
     }
+    pub(crate) fn free_ar_host(&mut self) {
+        for p in &mut self.ar_host {
+            if *p != 0 {
+                self.nv[0].free_host(*p as *mut std::ffi::c_void);
+                *p = 0;
+            }
+        }
+        self.ar_host_cap = 0;
+        if self.ar_mapped_host != 0 {
+            self.nv[0].free_host(self.ar_mapped_host as *mut std::ffi::c_void);
+            self.ar_mapped_host = 0;
+            self.ar_mapped_dev = [0, 0];
+            self.ar_mapped_seq = 0;
+        }
+    }
 }
 
 impl Drop for Nv2Backend {
@@ -268,5 +351,6 @@ impl Drop for Nv2Backend {
         // Drain both devices before `nv[0]` and `nv[1]` drop sequentially so
         // async cross-device peer copies cannot read freed memory/contexts.
         let _ = self.drain();
+        self.free_ar_host();
     }
 }

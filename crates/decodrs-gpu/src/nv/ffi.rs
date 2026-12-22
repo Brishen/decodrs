@@ -61,6 +61,10 @@ pub const CU_CTX_SCHED_SPIN: c_uint = 1;
 pub const CU_CTX_SCHED_YIELD: c_uint = 2;
 pub const CU_CTX_SCHED_BLOCKING_SYNC: c_uint = 4;
 
+// CU_MEMHOSTALLOC_* flags
+pub const CU_MEMHOSTALLOC_PORTABLE: c_uint = 1;
+pub const CU_MEMHOSTALLOC_DEVICEMAP: c_uint = 2;
+
 // CUjit_option (for cuModuleLoadDataEx when JIT-compiling PTX text)
 pub const CU_JIT_INFO_LOG_BUFFER: c_int = 3;
 pub const CU_JIT_INFO_LOG_BUFFER_SIZE_BYTES: c_int = 4;
@@ -142,6 +146,8 @@ cuda_api! {
     mem_alloc = "cuMemAlloc_v2": fn(*mut CUdeviceptr, usize);
     mem_free = "cuMemFree_v2": fn(CUdeviceptr);
     mem_alloc_host = "cuMemAllocHost_v2": fn(*mut *mut c_void, usize);
+    mem_host_alloc = "cuMemHostAlloc": fn(*mut *mut c_void, usize, c_uint);
+    mem_host_get_device_pointer = "cuMemHostGetDevicePointer_v2": fn(*mut CUdeviceptr, *mut c_void, c_uint);
     mem_free_host = "cuMemFreeHost": fn(*mut c_void);
     memcpy_htod = "cuMemcpyHtoD_v2": fn(CUdeviceptr, *const c_void, usize);
     memcpy_dtoh = "cuMemcpyDtoH_v2": fn(*mut c_void, CUdeviceptr, usize);

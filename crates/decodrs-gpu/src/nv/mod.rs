@@ -380,6 +380,9 @@ pub struct NvBackend {
     pub(crate) ink_r1_carveout_set: bool,
     /// pinned staging ring of `upload_staged` (multi-device backend only)
     pub(crate) stage: stage::Stage,
+    /// superseded scratch buffers kept alive until `sync()` / `Drop` so growing
+    /// internal scratch never forces a mid-pass graph flush
+    pub(crate) retired_scratch: Vec<DevBuf>,
 }
 
 // The context is made current on whichever thread calls in (see `enter`).
@@ -547,6 +550,7 @@ impl NvBackend {
                 smem_configured: HashMap::new(),
                 ink_r1_carveout_set: false,
                 stage: Default::default(),
+                retired_scratch: Vec::new(),
             })
         }
     }
@@ -711,6 +715,24 @@ impl NvBackend {
         Ok(())
     }
 
+    /// True when pass replay is active and unpaused (launches are being deferred).
+    pub(crate) fn replay_deferring(&self) -> bool {
+        self.replay.as_ref().is_some_and(|r| !r.paused)
+    }
+
+    /// Free scratch buffers retired during a recorded pass (caller synced).
+    pub(crate) fn free_retired_scratch(&mut self) {
+        if self.retired_scratch.is_empty() {
+            return;
+        }
+        let _ = self.enter();
+        for d in self.retired_scratch.drain(..) {
+            if d.pool.is_none() {
+                unsafe { (self.cu.mem_free)(d.ptr) };
+            }
+        }
+    }
+
     /// Internal scratch buffer `name`, grown to at least `bytes`.
     pub(crate) fn scratch(&mut self, name: &'static str, bytes: usize) -> Result<Buf> {
         if let Some(b) = self.scratch.get(name).copied() {
@@ -720,12 +742,30 @@ impl NvBackend {
             // Remove handle before freeing so a subsequent alloc_raw failure
             // cannot leave a dangling scratch slot that aliases a future user buffer.
             self.scratch.remove(name);
-            // queued kernels may still use the old one
-            cu!(self, (self.cu.ctx_synchronize)());
             let d = self.bufs[b.0 as usize].take().unwrap();
-            self.release(d)?;
+            if self.replay_deferring() {
+                self.retired_scratch.push(d);
+            } else {
+                // queued kernels may still use the old one
+                cu!(self, (self.cu.ctx_synchronize)());
+                self.release(d)?;
+            }
         }
-        let b = self.alloc_raw(bytes, false)?;
+        let b = if self.replay_deferring() {
+            // Allocate brand-new scratch directly without flushing pending
+            // launches (no pending kernel can reference this new pointer yet).
+            self.enter()?;
+            let size = bytes.max(4);
+            let padded = (size + 15) & !15;
+            let mut p: CUdeviceptr = 0;
+            let r = unsafe { (self.cu.mem_alloc)(&mut p, padded) };
+            if r != CUDA_SUCCESS {
+                return Err(Error::Device(format!("mem_alloc: {}", self.cu.describe(r))));
+            }
+            self.register(DevBuf { ptr: p, size, pool: None })
+        } else {
+            self.alloc_raw(bytes, false)?
+        };
         self.scratch.insert(name, b);
         Ok(b)
     }
@@ -832,11 +872,19 @@ impl Drop for NvBackend {
             for b in self.bufs.iter().flatten().filter(|b| b.pool.is_none()) {
                 (self.cu.mem_free)(b.ptr);
             }
+            for d in self.retired_scratch.drain(..) {
+                if d.pool.is_none() {
+                    (self.cu.mem_free)(d.ptr);
+                }
+            }
             for p in self.pools.iter().filter(|p| p.ptr != 0) {
                 (self.cu.mem_free)(p.ptr);
             }
             if !self.stage.side.is_null() {
                 (self.cu.stream_destroy)(self.stage.side);
+            }
+            if !self.stage.side_in.is_null() {
+                (self.cu.stream_destroy)(self.stage.side_in);
             }
             for &e in &self.stage.events {
                 (self.cu.event_destroy)(e);

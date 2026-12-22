@@ -17,14 +17,18 @@ pub(crate) struct Stage {
     /// events of this context, reused after [`NvBackend::reset_events`]
     pub events: Vec<CUevent>,
     events_used: usize,
-    /// a stream of its own for copies from the other device, so that they
-    /// order against the default stream only through events
+    /// a stream of its own for copies from the other device (and DtoH in
+    /// host-staged all-reduce), so that they order against the default stream
+    /// only through events
     pub side: CUstream,
+    /// a second non-blocking side stream for HtoD in host-staged all-reduce so
+    /// DtoH and HtoD overlap without head-of-line blocking
+    pub side_in: CUstream,
 }
 
 impl Default for Stage {
     fn default() -> Self {
-        Stage { ptr: std::ptr::null_mut(), used: 0, events: Vec::new(), events_used: 0, side: std::ptr::null_mut() }
+        Stage { ptr: std::ptr::null_mut(), used: 0, events: Vec::new(), events_used: 0, side: std::ptr::null_mut(), side_in: std::ptr::null_mut() }
     }
 }
 
@@ -135,6 +139,79 @@ impl NvBackend {
             cu!(self, (self.cu.stream_wait_event)(side, e, 0));
         }
         cu!(self, (self.cu.memcpy_peer_async)(dst, self.ctx, src, src_ctx, bytes, side));
+        let done = self.next_event()?;
+        cu!(self, (self.cu.event_record)(done, side));
+        Ok(done)
+    }
+
+    /// Allocate `bytes` of portable pinned host memory accessible to all CUDA
+    /// contexts (for full-duplex host-staged two-GPU exchanges).
+    pub(crate) fn alloc_host_portable(&mut self, bytes: usize) -> Result<*mut c_void> {
+        self.enter()?;
+        let mut h = std::ptr::null_mut();
+        cu!(self, (self.cu.mem_host_alloc)(&mut h, bytes, CU_MEMHOSTALLOC_PORTABLE));
+        Ok(h)
+    }
+
+    /// Allocate `bytes` of portable, device-mapped pinned host memory (zero-copy
+    /// accessible directly from kernels on all CUDA contexts), zero-initialised.
+    pub(crate) fn alloc_host_mapped(&mut self, bytes: usize) -> Result<*mut c_void> {
+        self.enter()?;
+        let mut h = std::ptr::null_mut();
+        cu!(self, (self.cu.mem_host_alloc)(&mut h, bytes, CU_MEMHOSTALLOC_PORTABLE | CU_MEMHOSTALLOC_DEVICEMAP));
+        unsafe { std::ptr::write_bytes(h as *mut u8, 0, bytes) };
+        Ok(h)
+    }
+
+    /// Device pointer in this context corresponding to a device-mapped host buffer.
+    pub(crate) fn host_device_ptr(&mut self, host_ptr: *mut c_void) -> Result<CUdeviceptr> {
+        self.enter()?;
+        let mut d: CUdeviceptr = 0;
+        cu!(self, (self.cu.mem_host_get_device_pointer)(&mut d, host_ptr, 0));
+        Ok(d)
+    }
+
+    /// Free pinned host memory allocated by [`Self::alloc_host_portable`].
+    pub(crate) fn free_host(&mut self, ptr: *mut c_void) {
+        if !ptr.is_null() {
+            let _ = self.enter();
+            unsafe { (self.cu.mem_free_host)(ptr) };
+        }
+    }
+
+    /// Queue an asynchronous device -> portable-pinned-host copy on `side`
+    /// after `after` have fired; returns the event recorded when it finishes.
+    pub(crate) fn copy_to_host_async(&mut self, host_dst: *mut c_void, src: u64, bytes: usize, after: &[CUevent]) -> Result<CUevent> {
+        self.enter()?;
+        if self.stage.side.is_null() {
+            let mut st = std::ptr::null_mut();
+            cu!(self, (self.cu.stream_create)(&mut st, 1));
+            self.stage.side = st;
+        }
+        let side = self.stage.side;
+        for &e in after {
+            cu!(self, (self.cu.stream_wait_event)(side, e, 0));
+        }
+        cu!(self, (self.cu.memcpy_dtoh_async)(host_dst, src, bytes, side));
+        let done = self.next_event()?;
+        cu!(self, (self.cu.event_record)(done, side));
+        Ok(done)
+    }
+
+    /// Queue an asynchronous portable-pinned-host -> device copy on `side_in`
+    /// after `after` have fired; returns the event recorded when it finishes.
+    pub(crate) fn copy_from_host_async(&mut self, dst: u64, host_src: *const c_void, bytes: usize, after: &[CUevent]) -> Result<CUevent> {
+        self.enter()?;
+        if self.stage.side_in.is_null() {
+            let mut st = std::ptr::null_mut();
+            cu!(self, (self.cu.stream_create)(&mut st, 1));
+            self.stage.side_in = st;
+        }
+        let side = self.stage.side_in;
+        for &e in after {
+            cu!(self, (self.cu.stream_wait_event)(side, e, 0));
+        }
+        cu!(self, (self.cu.memcpy_htod_async)(dst, host_src, bytes, side));
         let done = self.next_event()?;
         cu!(self, (self.cu.event_record)(done, side));
         Ok(done)

@@ -99,6 +99,7 @@ mod batch_seq;
 mod draft;
 // multi-sequence serving: the batched decode pass experiment
 pub mod multi;
+mod tp2;
 mod wide;
 mod wide_ctl;
 mod wide_pass;
@@ -357,6 +358,7 @@ impl Stack {
 }
 
 /// A small dense matrix (`ssm_alpha`, `ssm_beta`), row-major `[rows][cols]`.
+#[derive(Clone, Copy)]
 struct Dense {
     w: View,
     dtype: DType,
@@ -620,6 +622,8 @@ pub struct GpuModel<B: Backend> {
     ptq: bool,
     /// speculative decoding state for block-quantised models with an MTP head
     kspec: Option<draft::KSpec>,
+    /// symmetric 2-GPU tensor-parallel trunk (`devices == 2 && !ptq`)
+    tp2: Option<tp2::Tp2>,
 }
 
 /// Most logit rows one pass returns ([`GpuModel::eval_spec`]: the token and
@@ -847,10 +851,21 @@ impl<B: Backend> GpuModel<B> {
         // the draft head, if wanted and present (an unsupported one is an error:
         // load with `mtp: false` to run without)
         let mtp_il = if opts.mtp { crate::mtp::mtp_block(&g, &hp)? } else { None };
+        let te = tensor(&g, "token_embd.weight")?;
+        // PTQ1_0 weights throughout, or block-quantised ones (no PTQ1_0 at all)
+        let ptq = te.ggml_type == ggml_type::PTQ1_0;
+        if !ptq && QFmt::from_ggml(te.ggml_type).is_none() {
+            return unsupported(format!("token_embd.weight: type {} (the device forward pass takes PTQ1_0 or a block-quantised format)", decodrs_gguf::type_name(te.ggml_type)));
+        }
+        let use_tp2 = tp2::can_tp2(&g, &hp, ptq, be.devices(), be.replicas());
         let plan = mem_plan_with(&g, &hp, opts.chunk, mtp_il.is_some());
         let chunk_capacity = opts.chunk;
         let (free_before, _) = be.mem_info().map_err(dev)?;
-        let need = plan.total(opts.n_ctx);
+        let need = if use_tp2 {
+            plan.weights / 2 + plan.state / 2 + plan.arena + plan.mtp + opts.n_ctx * plan.per_ctx_token / 2
+        } else {
+            plan.total(opts.n_ctx)
+        };
         if free_before != usize::MAX && need.saturating_add(opts.reserve) > free_before {
             let mib = |b: usize| b / MIB;
             return Err(ModelError::Device(format!(
@@ -878,13 +893,12 @@ impl<B: Backend> GpuModel<B> {
             return unsupported("rope.dimension_count 0".into());
         }
 
-        // ---- state, KV cache, arena first: fail before the long upload
+        // ---- state, arena, RoPE first: fail before the long upload
         let n_gdn = hp.recurrent.iter().filter(|r| **r).count();
         let n_attn = hp.n_layer - n_gdn;
         let (conv_len, s_len) = (hp.conv_state_len(), hp.gdn_state_len());
         let state = be.alloc(plan.state.max(4)).map_err(dev)?;
         let kv_row = kv_w * 2; // bytes of one position's K (or V) row
-        let kv = be.alloc((n_attn * 2 * opts.n_ctx * kv_row).max(4)).map_err(dev)?;
         let widths = SlotWidths::new(&hp);
         let arena = be.alloc(opts.chunk * widths.per_token() * 4 + MAX_LOGIT_ROWS * hp.n_vocab * 4).map_err(dev)?;
         let mut off = 0usize;
@@ -922,105 +936,7 @@ impl<B: Backend> GpuModel<B> {
         let rope = be.alloc_f32(&cs).map_err(dev)?;
         drop(cs);
 
-        // ---- small f32 tensors: one buffer. Two passes over the directory:
-        // collect on the host, then upload once and hand out views.
-        let mut p = Params::default();
-        let mut signs = HashMap::new();
-        if let Some(h) = &hp.hadamard {
-            for (w, s) in &h.signs {
-                signs.insert(*w, p.push(s));
-            }
-        }
-        struct Small {
-            attn_norm: usize,
-            post_norm: usize,
-            /// gdn: conv, dt_bias, a, norm; attention: q_norm, k_norm
-            mixer: [usize; 4],
-        }
-        let mut small = Vec::with_capacity(hp.n_layer);
-        for il in 0..hp.n_layer {
-            let n = |s: &str| format!("blk.{il}.{s}");
-            let mixer = if hp.is_recurrent(il) {
-                [
-                    p.tensor(&g, &n("ssm_conv1d.weight"), hp.ssm_d_conv * conv_dim)?,
-                    p.tensor(&g, &n("ssm_dt.bias"), nv)?,
-                    p.tensor(&g, &n("ssm_a"), nv)?,
-                    p.tensor(&g, &n("ssm_norm.weight"), d)?,
-                ]
-            } else {
-                [p.tensor(&g, &n("attn_q_norm.weight"), hd)?, p.tensor(&g, &n("attn_k_norm.weight"), hd)?, 0, 0]
-            };
-            small.push(Small { attn_norm: p.tensor(&g, &n("attn_norm.weight"), e)?, post_norm: p.tensor(&g, &n("post_attention_norm.weight"), e)?, mixer });
-        }
-        let out_norm = p.tensor(&g, "output_norm.weight", e)?;
-        let params = be.alloc_f32(&p.data).map_err(dev)?;
-        let pv = |off: usize| params.at_f32(off);
-        let signs = signs.into_iter().map(|(w, off)| (w, pv(off))).collect();
-        let mut ld = Loader { be: &mut be, g: &g, hp: &hp, signs, weights: p.data.len() * 4 };
-        drop(p);
-
-        // ---- embedding table (row-major PTQ1_0, used by the gather op)
-        let te = tensor(&g, "token_embd.weight")?;
-        // PTQ1_0 weights throughout, or block-quantised ones (no PTQ1_0 at all)
-        let ptq = te.ggml_type == ggml_type::PTQ1_0;
-        if !ptq && QFmt::from_ggml(te.ggml_type).is_none() {
-            return unsupported(format!("token_embd.weight: type {} (the device forward pass takes PTQ1_0 or a block-quantised format)", decodrs_gguf::type_name(te.ggml_type)));
-        }
-        // a block-quantised table is read on the host: a few rows per pass
-        let (embd, host_embd) = if mtp_il.is_some() || !ptq {
-            (None, Some(te.clone()))
-        } else {
-            let embd = ld.be.alloc(te.nbytes as usize).map_err(dev)?;
-            ld.be.upload(embd.into(), g.tensor_bytes(te)).map_err(dev)?;
-            ld.weights += te.nbytes as usize;
-            (Some(embd), None)
-        };
-        let embd_fold = match &hp.hadamard {
-            Some(h) if h.inverse_weight_names.contains("token_embd.weight") => ld.fold_of("token_embd.weight", e)?,
-            _ => None,
-        };
-        if let Some(other) = hp.hadamard.as_ref().and_then(|h| h.inverse_weight_names.iter().find(|n| *n != "token_embd.weight")) {
-            return unsupported(format!("prism.hadamard inverse weight '{other}'"));
-        }
-
-        // ---- dense alpha / beta: one buffer
-        let dense_type = |t: &TensorInfo| -> Result<DType, ModelError> {
-            match t.ggml_type {
-                ggml_type::F32 => Ok(DType::F32),
-                ggml_type::F16 => Ok(DType::F16),
-                ggml_type::BF16 => Ok(DType::BF16),
-                other => unsupported(format!("{}: weight type {}", t.name, decodrs_gguf::type_name(other))),
-            }
-        };
-        let mut dense_bytes = 0usize;
-        let mut dense_at = Vec::new();
-        for il in (0..hp.n_layer).filter(|il| hp.is_recurrent(*il)) {
-            for s in ["ssm_alpha.weight", "ssm_beta.weight"] {
-                let name = format!("blk.{il}.{s}");
-                let t = tensor(&g, &name)?;
-                if t.dims != [e as u64, nv as u64] {
-                    return unsupported(format!("{name}: dims {:?}, expected [{e}, {nv}]", t.dims));
-                }
-                if QFmt::from_ggml(t.ggml_type).is_some() {
-                    continue; // loaded with the layer's matrices (`gates_q`)
-                }
-                if ld.fold_of(&name, e)?.is_some() {
-                    return unsupported(format!("{name}: Hadamard-folded dense weight"));
-                }
-                dense_at.push((t, dense_type(t)?, dense_bytes));
-                dense_bytes += (t.nbytes as usize).next_multiple_of(4);
-            }
-        }
-        let dense = ld.be.alloc(dense_bytes.max(4)).map_err(dev)?;
-        for (t, _, at) in &dense_at {
-            ld.be.upload(dense.at(*at), g.tensor_bytes(t)).map_err(dev)?;
-        }
-        ld.weights += dense_bytes;
-        let mut dense_iter = dense_at.iter().map(|(_, dt, at)| Dense { w: dense.at(*at), dtype: *dt });
-
-        // ---- the big matrices, in layer order. Announce their total first:
-        // a GPU driver rounds each allocation up to its page size, which over
-        // ~290 matrices would cost more than the reserve this model leaves.
+        // ---- Announce total matrix bytes before loading so GPU allocations share slabs.
         let matrices: usize = g
             .tensors()
             .iter()
@@ -1029,67 +945,172 @@ impl<B: Backend> GpuModel<B> {
             .map(|t| t.nbytes as usize)
             .sum();
         let matrices = matrices + if mtp_il.is_some() { draft::mtp_matrix_bytes(&g, &hp) + (64 << 10) } else { 0 };
-        // a split feed-forward block also has its second half on the other device
-        let matrices = if ld.be.devices() > 1 { matrices + matrices / 4 } else { matrices };
-        ld.be.reserve_weights(matrices).ok(); // only a hint: without it each matrix is its own allocation
-        let mut layers = Vec::with_capacity(hp.n_layer);
-        let (mut ig, mut ia) = (0usize, 0usize);
-        for (il, sm) in small.iter().enumerate() {
-            // a backend spanning several devices keeps a layer on one of them
-            ld.be.place_hint(il, hp.n_layer + 1).map_err(dev)?;
-            let n = |s: &str| format!("blk.{il}.{s}.weight");
-            let mixer = if hp.is_recurrent(il) {
-                let base = ig * (conv_len + s_len);
-                ig += 1;
-                let out = ld.stack(&[n("ssm_out")], value_dim, &[e])?;
-                let grouped = out.fold.is_some() && hp.hadamard.as_ref().is_some_and(|h| h.gdn_v_grouped);
-                let gates_q = match QFmt::from_ggml(tensor(&g, &n("ssm_alpha"))?.ggml_type) {
-                    Some(_) => Some(ld.stack(&[n("ssm_alpha"), n("ssm_beta")], e, &[nv, nv])?),
-                    None => None,
+        // Non-TP2 multi-GPU duplicates the second FFN half on the peer card; TP2 splits 50/50 with no duplicate.
+        let matrices = if be.devices() > 1 && !use_tp2 { matrices + matrices / 4 } else { matrices };
+        be.reserve_weights(matrices).ok(); // only a hint: without it each matrix is its own allocation
+
+        let (tp2_state, layers, out_norm_view, embd, host_embd, embd_fold, signs, trunk_weights) = if use_tp2 {
+            let (tp2_s, out_n, w) = tp2::load_tp2(&mut be, &g, &hp, &opts, state)?;
+            (Some(tp2_s), Vec::new(), out_n, None, Some(te.clone()), None, HashMap::new(), w)
+        } else {
+            let kv = be.alloc((n_attn * 2 * opts.n_ctx * kv_row).max(4)).map_err(dev)?;
+
+            // ---- small f32 tensors: one buffer. Two passes over the directory:
+            // collect on the host, then upload once and hand out views.
+            let mut p = Params::default();
+            let mut signs = HashMap::new();
+            if let Some(h) = &hp.hadamard {
+                for (w, s) in &h.signs {
+                    signs.insert(*w, p.push(s));
+                }
+            }
+            struct Small {
+                attn_norm: usize,
+                post_norm: usize,
+                /// gdn: conv, dt_bias, a, norm; attention: q_norm, k_norm
+                mixer: [usize; 4],
+            }
+            let mut small = Vec::with_capacity(hp.n_layer);
+            for il in 0..hp.n_layer {
+                let n = |s: &str| format!("blk.{il}.{s}");
+                let mixer = if hp.is_recurrent(il) {
+                    [
+                        p.tensor(&g, &n("ssm_conv1d.weight"), hp.ssm_d_conv * conv_dim)?,
+                        p.tensor(&g, &n("ssm_dt.bias"), nv)?,
+                        p.tensor(&g, &n("ssm_a"), nv)?,
+                        p.tensor(&g, &n("ssm_norm.weight"), d)?,
+                    ]
+                } else {
+                    [p.tensor(&g, &n("attn_q_norm.weight"), hd)?, p.tensor(&g, &n("attn_k_norm.weight"), hd)?, 0, 0]
                 };
-                let (alpha, beta) = match gates_q {
-                    // placeholders: nothing reads them
-                    Some(_) => (Dense { w: dense.at(0), dtype: DType::F32 }, Dense { w: dense.at(0), dtype: DType::F32 }),
-                    None => (dense_iter.next().expect("one per gdn layer"), dense_iter.next().expect("one per gdn layer")),
-                };
-                let alpha_beta_stacked = gates_q.is_none() && alpha.dtype == beta.dtype && alpha.w.buf == beta.w.buf && beta.w.off == alpha.w.off + nv * e * alpha.dtype.size();
-                Mixer::Gdn(Box::new(GdnLayer {
-                    qkvz: ld.stack(&[n("attn_qkv"), n("attn_gate")], e, &[conv_dim, value_dim])?,
-                    alpha,
-                    beta,
-                    gates_q,
-                    alpha_beta_stacked,
-                    conv: pv(sm.mixer[0]),
-                    dt_bias: pv(sm.mixer[1]),
-                    a: pv(sm.mixer[2]),
-                    norm: pv(sm.mixer[3]),
-                    out,
-                    grouped,
-                    conv_state: state.at_f32(base),
-                    s_state: state.at_f32(base + conv_len),
-                }))
+                small.push(Small { attn_norm: p.tensor(&g, &n("attn_norm.weight"), e)?, post_norm: p.tensor(&g, &n("post_attention_norm.weight"), e)?, mixer });
+            }
+            let out_norm = p.tensor(&g, "output_norm.weight", e)?;
+            let params = be.alloc_f32(&p.data).map_err(dev)?;
+            let pv = |off: usize| params.at_f32(off);
+            let signs: HashMap<usize, View> = signs.into_iter().map(|(w, off)| (w, pv(off))).collect();
+            let mut ld = Loader { be: &mut be, g: &g, hp: &hp, signs: signs.clone(), weights: p.data.len() * 4 };
+            drop(p);
+
+            // a block-quantised table is read on the host: a few rows per pass
+            let (embd, host_embd) = if mtp_il.is_some() || !ptq {
+                (None, Some(te.clone()))
             } else {
-                let base = ia * 2 * opts.n_ctx * kv_row;
-                ia += 1;
-                Mixer::Attn(Box::new(AttnLayer {
-                    qkv: ld.stack(&[n("attn_q"), n("attn_k"), n("attn_v")], e, &[2 * attn_w, kv_w, kv_w])?,
-                    out: ld.stack(&[n("attn_output")], attn_w, &[e])?,
-                    q_norm: pv(sm.mixer[0]),
-                    k_norm: pv(sm.mixer[1]),
-                    k_cache: kv.at(base),
-                    v_cache: kv.at(base + opts.n_ctx * kv_row),
-                }))
+                let embd = ld.be.alloc(te.nbytes as usize).map_err(dev)?;
+                ld.be.upload(embd.into(), g.tensor_bytes(te)).map_err(dev)?;
+                ld.weights += te.nbytes as usize;
+                (Some(embd), None)
             };
-            let split = if ld.be.devices() > 1 { ld.ffn_split(il, &n("ffn_gate"), &n("ffn_up"), &n("ffn_down"), e, n_ff)? } else { None };
-            let (gate_up, down, half) = match split {
-                Some((gu, dn, half)) => (gu, dn, Some(half)),
-                None => (ld.gate_up(n("ffn_gate"), n("ffn_up"), e, n_ff)?, ld.stack(&[n("ffn_down")], n_ff, &[e])?, None),
+            let embd_fold = match &hp.hadamard {
+                Some(h) if h.inverse_weight_names.contains("token_embd.weight") => ld.fold_of("token_embd.weight", e)?,
+                _ => None,
             };
-            layers.push(Layer { attn_norm: pv(sm.attn_norm), post_norm: pv(sm.post_norm), mixer, gate_up, down, half });
-        }
+            if let Some(other) = hp.hadamard.as_ref().and_then(|h| h.inverse_weight_names.iter().find(|n| *n != "token_embd.weight")) {
+                return unsupported(format!("prism.hadamard inverse weight '{other}'"));
+            }
+
+            // ---- dense alpha / beta: one buffer
+            let dense_type = |t: &TensorInfo| -> Result<DType, ModelError> {
+                match t.ggml_type {
+                    ggml_type::F32 => Ok(DType::F32),
+                    ggml_type::F16 => Ok(DType::F16),
+                    ggml_type::BF16 => Ok(DType::BF16),
+                    other => unsupported(format!("{}: weight type {}", t.name, decodrs_gguf::type_name(other))),
+                }
+            };
+            let mut dense_bytes = 0usize;
+            let mut dense_at = Vec::new();
+            for il in (0..hp.n_layer).filter(|il| hp.is_recurrent(*il)) {
+                for s in ["ssm_alpha.weight", "ssm_beta.weight"] {
+                    let name = format!("blk.{il}.{s}");
+                    let t = tensor(&g, &name)?;
+                    if t.dims != [e as u64, nv as u64] {
+                        return unsupported(format!("{name}: dims {:?}, expected [{e}, {nv}]", t.dims));
+                    }
+                    if QFmt::from_ggml(t.ggml_type).is_some() {
+                        continue; // loaded with the layer's matrices (`gates_q`)
+                    }
+                    if ld.fold_of(&name, e)?.is_some() {
+                        return unsupported(format!("{name}: Hadamard-folded dense weight"));
+                    }
+                    dense_at.push((t, dense_type(t)?, dense_bytes));
+                    dense_bytes += (t.nbytes as usize).next_multiple_of(4);
+                }
+            }
+            let dense = ld.be.alloc(dense_bytes.max(4)).map_err(dev)?;
+            for (t, _, at) in &dense_at {
+                ld.be.upload(dense.at(*at), g.tensor_bytes(t)).map_err(dev)?;
+            }
+            ld.weights += dense_bytes;
+            let mut dense_iter = dense_at.iter().map(|(_, dt, at)| Dense { w: dense.at(*at), dtype: *dt });
+
+            let mut layers = Vec::with_capacity(hp.n_layer);
+            let (mut ig, mut ia) = (0usize, 0usize);
+            for (il, sm) in small.iter().enumerate() {
+                // a backend spanning several devices keeps a layer on one of them
+                ld.be.place_hint(il, hp.n_layer + 1).map_err(dev)?;
+                let n = |s: &str| format!("blk.{il}.{s}.weight");
+                let mixer = if hp.is_recurrent(il) {
+                    let base = ig * (conv_len + s_len);
+                    ig += 1;
+                    let out = ld.stack(&[n("ssm_out")], value_dim, &[e])?;
+                    let grouped = out.fold.is_some() && hp.hadamard.as_ref().is_some_and(|h| h.gdn_v_grouped);
+                    let gates_q = match QFmt::from_ggml(tensor(&g, &n("ssm_alpha"))?.ggml_type) {
+                        Some(_) => Some(ld.stack(&[n("ssm_alpha"), n("ssm_beta")], e, &[nv, nv])?),
+                        None => None,
+                    };
+                    let (alpha, beta) = match gates_q {
+                        // placeholders: nothing reads them
+                        Some(_) => (Dense { w: dense.at(0), dtype: DType::F32 }, Dense { w: dense.at(0), dtype: DType::F32 }),
+                        None => (dense_iter.next().expect("one per gdn layer"), dense_iter.next().expect("one per gdn layer")),
+                    };
+                    let alpha_beta_stacked = gates_q.is_none() && alpha.dtype == beta.dtype && alpha.w.buf == beta.w.buf && beta.w.off == alpha.w.off + nv * e * alpha.dtype.size();
+                    Mixer::Gdn(Box::new(GdnLayer {
+                        qkvz: ld.stack(&[n("attn_qkv"), n("attn_gate")], e, &[conv_dim, value_dim])?,
+                        alpha,
+                        beta,
+                        gates_q,
+                        alpha_beta_stacked,
+                        conv: pv(sm.mixer[0]),
+                        dt_bias: pv(sm.mixer[1]),
+                        a: pv(sm.mixer[2]),
+                        norm: pv(sm.mixer[3]),
+                        out,
+                        grouped,
+                        conv_state: state.at_f32(base),
+                        s_state: state.at_f32(base + conv_len),
+                    }))
+                } else {
+                    let base = ia * 2 * opts.n_ctx * kv_row;
+                    ia += 1;
+                    Mixer::Attn(Box::new(AttnLayer {
+                        qkv: ld.stack(&[n("attn_q"), n("attn_k"), n("attn_v")], e, &[2 * attn_w, kv_w, kv_w])?,
+                        out: ld.stack(&[n("attn_output")], attn_w, &[e])?,
+                        q_norm: pv(sm.mixer[0]),
+                        k_norm: pv(sm.mixer[1]),
+                        k_cache: kv.at(base),
+                        v_cache: kv.at(base + opts.n_ctx * kv_row),
+                    }))
+                };
+                let split = if ld.be.devices() > 1 { ld.ffn_split(il, &n("ffn_gate"), &n("ffn_up"), &n("ffn_down"), e, n_ff)? } else { None };
+                let (gate_up, down, half) = match split {
+                    Some((gu, dn, half)) => (gu, dn, Some(half)),
+                    None => (ld.gate_up(n("ffn_gate"), n("ffn_up"), e, n_ff)?, ld.stack(&[n("ffn_down")], n_ff, &[e])?, None),
+                };
+                layers.push(Layer { attn_norm: pv(sm.attn_norm), post_norm: pv(sm.post_norm), mixer, gate_up, down, half });
+            }
+            let w = ld.weights;
+            (None, layers, pv(out_norm), embd, host_embd, embd_fold, signs, w)
+        };
+
+        let mut ld = Loader { be: &mut be, g: &g, hp: &hp, signs, weights: trunk_weights };
         // llama.cpp ties the head to the embedding table when output.weight
         // is absent; that table is latent here, so refuse rather than guess.
-        ld.be.place_hint(hp.n_layer, hp.n_layer + 1).map_err(dev)?;
+        if use_tp2 {
+            ld.be.place_device(1).map_err(dev)?;
+        } else {
+            ld.be.place_hint(hp.n_layer, hp.n_layer + 1).map_err(dev)?;
+        }
         // no output.weight: llama.cpp ties the head to the embedding table.
         // A block-quantised table is plain rows and serves as is; a PTQ1_0
         // one is latent (Hadamard-folded the other way), so that is refused.
@@ -1111,9 +1132,17 @@ impl<B: Backend> GpuModel<B> {
                 let row_bytes = fmt.mat_bytes(1, e, 1);
                 let raw = g.tensor_bytes(out_t);
                 let wa = ld.be.load_qmat(fmt, &raw[..rows_a * row_bytes], rows_a, e, 1, None).map_err(dev)?;
-                ld.be.place_other().map_err(dev)?;
+                if use_tp2 {
+                    ld.be.place_device(0).map_err(dev)?;
+                } else {
+                    ld.be.place_other().map_err(dev)?;
+                }
                 let wb = ld.be.load_qmat(fmt, &raw[rows_a * row_bytes..], rows_b, e, 1, None).map_err(dev)?;
-                ld.be.place_hint(hp.n_layer, hp.n_layer + 1).map_err(dev)?;
+                if use_tp2 {
+                    ld.be.place_device(1).map_err(dev)?;
+                } else {
+                    ld.be.place_hint(hp.n_layer, hp.n_layer + 1).map_err(dev)?;
+                }
                 ld.weights += out_t.nbytes as usize;
                 Stack { mat: StackW::Split([wa, wb]), fold: None }
             } else {
@@ -1127,10 +1156,10 @@ impl<B: Backend> GpuModel<B> {
         let mut weights = ld.weights;
         // the legacy decode and wide passes are written for PTQ1_0 weights;
         // block-quantised trunks with an MTP head use the general pass (`KSpec`).
-        let ptq = ptq && output.is_ptq() && layers.iter().all(|l| l.is_ptq());
+        let ptq = ptq && tp2_state.is_none() && output.is_ptq() && layers.iter().all(|l| l.is_ptq());
         let mtp = match mtp_il {
             Some(il) => {
-                let (m, w) = draft::Mtp::load(&mut be, &g, &hp, il, opts.n_ctx, ptq)?;
+                let (m, w) = draft::Mtp::load(&mut be, &g, &hp, il, opts.n_ctx, ptq, use_tp2)?;
                 weights += w;
                 Some(m)
             }
@@ -1160,7 +1189,7 @@ impl<B: Backend> GpuModel<B> {
             host_embd,
             embd_fold,
             layers,
-            out_norm: pv(out_norm),
+            out_norm: out_norm_view,
             output,
             rope,
             rope_ctx,
@@ -1178,6 +1207,7 @@ impl<B: Backend> GpuModel<B> {
             wide,
             ptq,
             kspec,
+            tp2: tp2_state,
         })
     }
 
@@ -1322,6 +1352,9 @@ impl<B: Backend> GpuModel<B> {
     /// stored) but the recurrent state is left as it is after the others
     /// (their recurrence runs on `spec_state`, which must then be allocated).
     fn forward(&mut self, tokens: &[u32], logit_rows: usize, spec: usize, trace: Option<&mut (dyn FnMut(TraceItem<'_>) + '_)>) -> DevResult<()> {
+        if self.tp2.is_some() {
+            return self.forward_tp2(tokens, logit_rows, spec, trace);
+        }
         self.touch_state();
         self.be.set_pass_replay_paused(tokens.len() > 16)?;
         debug_assert!(logit_rows <= MAX_LOGIT_ROWS.min(tokens.len()) && spec < tokens.len());

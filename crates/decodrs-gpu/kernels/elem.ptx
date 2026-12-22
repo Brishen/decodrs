@@ -36,6 +36,265 @@ L_done:
 }
 
 // ---------------------------------------------------------------------
+// add3_f32(a, b, c, y, n):  y[i] = (a[i] + b[i]) + c[i]
+// ---------------------------------------------------------------------
+.visible .entry add3_f32(
+    .param .u64 p_a, .param .u64 p_b, .param .u64 p_c, .param .u64 p_y, .param .u32 p_n)
+{
+    .reg .pred %p;
+    .reg .b32 %i, %n, %t;
+    .reg .b64 %a, %b, %c, %y, %off;
+    .reg .f32 %fa, %fb, %fc;
+    ld.param.u64 %a, [p_a];
+    ld.param.u64 %b, [p_b];
+    ld.param.u64 %c, [p_c];
+    ld.param.u64 %y, [p_y];
+    ld.param.u32 %n, [p_n];
+    #GIDX %i, %t
+    setp.ge.u32 %p, %i, %n;
+    @%p bra L_done;
+    mul.wide.u32 %off, %i, 4;
+    add.u64 %a, %a, %off;
+    add.u64 %b, %b, %off;
+    add.u64 %c, %c, %off;
+    add.u64 %y, %y, %off;
+    ld.global.f32 %fa, [%a];
+    ld.global.f32 %fb, [%b];
+    ld.global.f32 %fc, [%c];
+    add.f32 %fa, %fa, %fb;
+    add.f32 %fa, %fa, %fc;
+    st.global.f32 [%y], %fa;
+L_done:
+    ret;
+}
+
+// ---------------------------------------------------------------------
+// add3_f16_f32(a_f16, b_f16, x_f32, n):
+//   x[i] = ((f32)a[i] + (f32)b[i]) + x[i]
+// ---------------------------------------------------------------------
+.visible .entry add3_f16_f32(
+    .param .u64 p_a, .param .u64 p_b, .param .u64 p_x, .param .u32 p_n)
+{
+    .reg .pred %p;
+    .reg .b32 %i, %n, %t;
+    .reg .b64 %a, %b, %x, %off2, %off4;
+    .reg .b16 %ha, %hb;
+    .reg .f32 %fa, %fb, %fx;
+    ld.param.u64 %a, [p_a];
+    ld.param.u64 %b, [p_b];
+    ld.param.u64 %x, [p_x];
+    ld.param.u32 %n, [p_n];
+    #GIDX %i, %t
+    setp.ge.u32 %p, %i, %n;
+    @%p bra L_done;
+    mul.wide.u32 %off2, %i, 2;
+    mul.wide.u32 %off4, %i, 4;
+    add.u64 %a, %a, %off2;
+    add.u64 %b, %b, %off2;
+    add.u64 %x, %x, %off4;
+    ld.global.u16 %ha, [%a];
+    ld.global.u16 %hb, [%b];
+    ld.global.f32 %fx, [%x];
+    cvt.f32.f16 %fa, %ha;
+    cvt.f32.f16 %fb, %hb;
+    add.f32 %fa, %fa, %fb;
+    add.f32 %fa, %fa, %fx;
+    st.global.f32 [%x], %fa;
+L_done:
+    ret;
+}
+
+// ---------------------------------------------------------------------
+// all_reduce_add_mapped(t_local, x, my_buf, peer_buf, my_flag, peer_flag, seq, n4):
+//   1-CTA (1024 threads) zero-copy PCIe all-reduce + residual add for
+//   n = 4 * n4 f32 elements (16-byte aligned pointers).
+//   1. Streams t_local -> my_buf (mapped pinned host memory, write-through)
+//   2. membar.sys + bar.sync 0; thread 0 publishes seq to my_flag (release.sys)
+//   3. Thread 0 spins on peer_flag (acquire.sys) until >= seq; bar.sync 0
+//   4. Streams peer_buf (.cv, bypass L1/L2) and computes x = (t_local + peer) + x
+// ---------------------------------------------------------------------
+.visible .entry all_reduce_add_mapped(
+    .param .u64 p_t,
+    .param .u64 p_x,
+    .param .u64 p_my,
+    .param .u64 p_peer,
+    .param .u64 p_myf,
+    .param .u64 p_peerf,
+    .param .u32 p_seq,
+    .param .u32 p_n4)
+{
+    .reg .pred %p;
+    .reg .b32 %tx, %n4, %i, %seq, %got;
+    .reg .b64 %pt, %px, %pmy, %ppeer, %pmyf, %ppeerf, %off, %a, %b, %c;
+    .reg .f32 %t0, %t1, %t2, %t3, %r0, %r1, %r2, %r3, %x0, %x1, %x2, %x3;
+
+    ld.param.u64 %pt,     [p_t];
+    ld.param.u64 %px,     [p_x];
+    ld.param.u64 %pmy,    [p_my];
+    ld.param.u64 %ppeer,  [p_peer];
+    ld.param.u64 %pmyf,   [p_myf];
+    ld.param.u64 %ppeerf, [p_peerf];
+    ld.param.u32 %seq,    [p_seq];
+    ld.param.u32 %n4,     [p_n4];
+    mov.u32 %tx, %tid.x;
+
+    // Phase 1: stream t_local -> my_buf (write-through to host RAM)
+    mov.u32 %i, %tx;
+L_wr:
+    setp.ge.u32 %p, %i, %n4;
+    @%p bra L_wr_done;
+    mul.wide.u32 %off, %i, 16;
+    add.u64 %a, %pt, %off;
+    add.u64 %b, %pmy, %off;
+    ld.global.v4.f32 {%t0, %t1, %t2, %t3}, [%a];
+    st.global.wt.v4.f32 [%b], {%t0, %t1, %t2, %t3};
+    add.u32 %i, %i, 1024;
+    bra L_wr;
+L_wr_done:
+    membar.sys;
+    bar.sync 0;
+    setp.ne.u32 %p, %tx, 0;
+    @%p bra L_wait_done;
+    st.release.sys.global.u32 [%pmyf], %seq;
+L_spin:
+    ld.acquire.sys.global.u32 %got, [%ppeerf];
+    setp.lt.u32 %p, %got, %seq;
+    @%p bra L_spin;
+L_wait_done:
+    bar.sync 0;
+
+    // Phase 2: read peer_buf (bypass L1/L2) + fused (t_local + peer) + x
+    mov.u32 %i, %tx;
+L_rd:
+    setp.ge.u32 %p, %i, %n4;
+    @%p bra L_done;
+    mul.wide.u32 %off, %i, 16;
+    add.u64 %a, %pt, %off;
+    add.u64 %b, %ppeer, %off;
+    add.u64 %c, %px, %off;
+    ld.global.v4.f32    {%t0, %t1, %t2, %t3}, [%a];
+    ld.global.cv.v4.f32 {%r0, %r1, %r2, %r3}, [%b];
+    ld.global.v4.f32    {%x0, %x1, %x2, %x3}, [%c];
+    add.f32 %t0, %t0, %r0;
+    add.f32 %t1, %t1, %r1;
+    add.f32 %t2, %t2, %r2;
+    add.f32 %t3, %t3, %r3;
+    add.f32 %t0, %t0, %x0;
+    add.f32 %t1, %t1, %x1;
+    add.f32 %t2, %t2, %x2;
+    add.f32 %t3, %t3, %x3;
+    st.global.v4.f32 [%c], {%t0, %t1, %t2, %t3};
+    add.u32 %i, %i, 1024;
+    bra L_rd;
+L_done:
+    ret;
+}
+
+// ---------------------------------------------------------------------
+// all_reduce_add_mapped_f16(t_local, x, my_buf_f16, peer_buf_f16,
+//                           my_flag, peer_flag, seq, n4):
+//   1-CTA (1024 threads) zero-copy PCIe all-reduce exchanging f16 payloads
+//   (half the PCIe bandwidth for speculative batches n = 4..25) while keeping
+//   residual `x` in f32 and bit-identical across both GPUs:
+//     x = (f32(f16(t_local)) + f32(f16(peer))) + x
+// ---------------------------------------------------------------------
+.visible .entry all_reduce_add_mapped_f16(
+    .param .u64 p_t,
+    .param .u64 p_x,
+    .param .u64 p_my,
+    .param .u64 p_peer,
+    .param .u64 p_myf,
+    .param .u64 p_peerf,
+    .param .u32 p_seq,
+    .param .u32 p_n4)
+{
+    .reg .pred %p;
+    .reg .b32 %tx, %n4, %i, %seq, %got, %h01, %h23, %l01, %l23;
+    .reg .b16 %s0, %s1, %s2, %s3, %q0, %q1, %q2, %q3;
+    .reg .b64 %pt, %px, %pmy, %ppeer, %pmyf, %ppeerf, %off16, %off8, %a, %b, %c;
+    .reg .f32 %t0, %t1, %t2, %t3, %r0, %r1, %r2, %r3, %x0, %x1, %x2, %x3;
+
+    ld.param.u64 %pt,     [p_t];
+    ld.param.u64 %px,     [p_x];
+    ld.param.u64 %pmy,    [p_my];
+    ld.param.u64 %ppeer,  [p_peer];
+    ld.param.u64 %pmyf,   [p_myf];
+    ld.param.u64 %ppeerf, [p_peerf];
+    ld.param.u32 %seq,    [p_seq];
+    ld.param.u32 %n4,     [p_n4];
+    mov.u32 %tx, %tid.x;
+
+    // Phase 1: pack f32x4 -> f16x4 and write-through to host RAM
+    mov.u32 %i, %tx;
+L_wr:
+    setp.ge.u32 %p, %i, %n4;
+    @%p bra L_wr_done;
+    mul.wide.u32 %off16, %i, 16;
+    mul.wide.u32 %off8,  %i, 8;
+    add.u64 %a, %pt, %off16;
+    add.u64 %b, %pmy, %off8;
+    ld.global.v4.f32 {%t0, %t1, %t2, %t3}, [%a];
+    cvt.rn.f16x2.f32 %h01, %t1, %t0;
+    cvt.rn.f16x2.f32 %h23, %t3, %t2;
+    st.global.wt.v2.u32 [%b], {%h01, %h23};
+    add.u32 %i, %i, 1024;
+    bra L_wr;
+L_wr_done:
+    membar.sys;
+    bar.sync 0;
+    setp.ne.u32 %p, %tx, 0;
+    @%p bra L_wait_done;
+    st.release.sys.global.u32 [%pmyf], %seq;
+L_spin:
+    ld.acquire.sys.global.u32 %got, [%ppeerf];
+    setp.lt.u32 %p, %got, %seq;
+    @%p bra L_spin;
+L_wait_done:
+    bar.sync 0;
+
+    // Phase 2: read peer f16x4 (.cv bypass L1/L2) + bit-identical (f16(t) + f16(peer)) + x
+    mov.u32 %i, %tx;
+L_rd:
+    setp.ge.u32 %p, %i, %n4;
+    @%p bra L_done;
+    mul.wide.u32 %off16, %i, 16;
+    mul.wide.u32 %off8,  %i, 8;
+    add.u64 %a, %pt, %off16;
+    add.u64 %b, %ppeer, %off8;
+    add.u64 %c, %px, %off16;
+    ld.global.v4.f32    {%t0, %t1, %t2, %t3}, [%a];
+    ld.global.cv.v2.u32 {%h01, %h23}, [%b];
+    ld.global.v4.f32    {%x0, %x1, %x2, %x3}, [%c];
+    cvt.rn.f16x2.f32 %l01, %t1, %t0;
+    cvt.rn.f16x2.f32 %l23, %t3, %t2;
+    mov.b32 {%q0, %q1}, %l01;
+    mov.b32 {%q2, %q3}, %l23;
+    cvt.f32.f16 %t0, %q0;
+    cvt.f32.f16 %t1, %q1;
+    cvt.f32.f16 %t2, %q2;
+    cvt.f32.f16 %t3, %q3;
+    mov.b32 {%s0, %s1}, %h01;
+    mov.b32 {%s2, %s3}, %h23;
+    cvt.f32.f16 %r0, %s0;
+    cvt.f32.f16 %r1, %s1;
+    cvt.f32.f16 %r2, %s2;
+    cvt.f32.f16 %r3, %s3;
+    add.f32 %t0, %t0, %r0;
+    add.f32 %t1, %t1, %r1;
+    add.f32 %t2, %t2, %r2;
+    add.f32 %t3, %t3, %r3;
+    add.f32 %t0, %t0, %x0;
+    add.f32 %t1, %t1, %x1;
+    add.f32 %t2, %t2, %x2;
+    add.f32 %t3, %t3, %x3;
+    st.global.v4.f32 [%c], {%t0, %t1, %t2, %t3};
+    add.u32 %i, %i, 1024;
+    bra L_rd;
+L_done:
+    ret;
+}
+
+// ---------------------------------------------------------------------
 // silu_mul(gate, x, y, n):  y[i] = gate[i] / (1 + exp(-gate[i])) * x[i]
 // ---------------------------------------------------------------------
 .visible .entry silu_mul(

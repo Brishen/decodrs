@@ -46,9 +46,9 @@ use std::time::Instant;
 use decodrs_api::Logits;
 use decodrs_gguf::{ggml_type, GgufFile, TensorInfo};
 use decodrs_gpu::qmat::QFmt;
-use decodrs_gpu::{AttnArgs, AttnPrep, Backend, Buf, DType, DenseOut, GdnArgs, GdnIn, GdnSpecArgs, NormKind, Q6Mat, QMat, View};
+use decodrs_gpu::{AttnArgs, AttnPrep, Backend, Buf, DType, DenseOut, GdnArgs, GdnIn, GdnSpecArgs, NormKind, Q6Mat, QLinear, QMat, View};
 
-use super::{dev, tensor, unsupported, DevResult, GpuModel, Mixer, Run, MAX_LOGIT_ROWS};
+use super::{dev, tensor, unsupported, DevResult, GpuModel, Mixer, Run, StackW, MAX_LOGIT_ROWS};
 use crate::hparams::{Hparams, ModelError};
 use crate::mtp::{mtp_block, mtp_name};
 
@@ -227,6 +227,24 @@ enum MtpGateUp {
     Split(MtpMat, MtpMat),
 }
 
+/// Symmetric 2-GPU TP=2 weights & per-GPU KV caches for the MTP draft head
+/// (`blk.64`): `eh_e` on device 0, `eh_h` on device 1, and attention + FFN
+/// split 50/50 across both cards with zero weight duplication.
+struct MtpTp2 {
+    eh_e: QMat,
+    eh_h: QMat,
+    q: [QMat; 2],
+    o: [QMat; 2],
+    glu: [QMat; 2],
+    down: [QMat; 2],
+    k: [View; 2],
+    v: [View; 2],
+    k_cache: [View; 2],
+    v_cache: [View; 2],
+    #[allow(dead_code)]
+    kv_bufs: [Buf; 2],
+}
+
 /// The MTP draft head on the device.
 pub(super) struct Mtp {
     /// the head's embedding table (host side, in the mmap)
@@ -248,6 +266,8 @@ pub(super) struct Mtp {
     down: MtpMat,
     /// second FFN half when split across two devices (`!ptq && be.devices() > 1`)
     half: Option<Box<super::FfnHalf>>,
+    /// symmetric TP=2 draft head (when trunk uses TP=2)
+    tp2: Option<Box<MtpTp2>>,
     /// `attn_k`, `attn_v`: f16 `[n_embd_kv][n_embd]` each
     k: View,
     v: View,
@@ -294,7 +314,7 @@ pub(super) fn mtp_matrix_bytes(g: &GgufFile, hp: &Hparams) -> usize {
 
 impl Mtp {
     /// Load block `il`. `n_ctx` sizes the head's KV cache.
-    pub(super) fn load<B: Backend>(be: &mut B, g: &GgufFile, hp: &Hparams, il: usize, n_ctx: usize, ptq: bool) -> Result<(Mtp, usize), ModelError> {
+    pub(super) fn load<B: Backend>(be: &mut B, g: &GgufFile, hp: &Hparams, il: usize, n_ctx: usize, ptq: bool, use_tp2: bool) -> Result<(Mtp, usize), ModelError> {
         let e = hp.n_embd;
         let (attn_w, kv_w, hd) = (hp.n_embd_attn(), hp.n_embd_kv(), hp.n_embd_head_k);
         let n = |s: &str| mtp_name(il, s);
@@ -326,6 +346,7 @@ impl Mtp {
         let pv = |i: usize| pbuf.at_f32(offs[i]);
 
         // projection matrices: Q6_K packed for PTQ1_0 trunks, or QMat for block-quantised trunks
+        let mut tp2_mtp: Option<Box<MtpTp2>> = None;
         let (eh_e, eh_h, q, o, gate_up, down, half) = if ptq {
             let q6_bytes = |name: &str, n_in: usize, n_out: usize| -> Result<&[u8], ModelError> {
                 let t = tensor(g, name)?;
@@ -401,38 +422,100 @@ impl Mtp {
                 buf_h.extend_from_slice(&row[half_bytes..]);
             }
             weights += eh_t.nbytes as usize;
-            let eh_e = MtpMat::Q(be.load_qmat(eh_fmt, &buf_e, e, e, 1, None).map_err(dev)?);
-            let eh_h = MtpMat::Q(be.load_qmat(eh_fmt, &buf_h, e, e, 1, None).map_err(dev)?);
-            let q = load_q(be, &mut weights, &n("attn_q.weight"), e, 2 * attn_w)?;
-            let o = load_q(be, &mut weights, &n("attn_output.weight"), attn_w, e)?;
-            let split = if be.devices() > 1 {
-                super::load_ffn_split_raw(be, g, &n("ffn_gate.weight"), &n("ffn_up.weight"), &n("ffn_down.weight"), e, hp.n_ff, |be| {
-                    be.place_hint(hp.n_layer, hp.n_layer + 1)
-                })?
+            let (qt, qfmt) = q_tensor(&n("attn_q.weight"), e, 2 * attn_w)?;
+            let (ot, ofmt) = q_tensor(&n("attn_output.weight"), attn_w, e)?;
+            let (tg, gfmt) = q_tensor(&n("ffn_gate.weight"), e, hp.n_ff)?;
+            let (tu, ufmt) = q_tensor(&n("ffn_up.weight"), e, hp.n_ff)?;
+            let (td, dfmt) = q_tensor(&n("ffn_down.weight"), hp.n_ff, e)?;
+            let unit = dfmt.col_multiple().max(256);
+            let can_mtp_tp2 = use_tp2
+                && hp.n_head >= 2
+                && hp.n_head.is_multiple_of(2)
+                && hp.n_head_kv >= 2
+                && hp.n_head_kv.is_multiple_of(2)
+                && hp.gdn_conv_dim().max(2 * attn_w) >= e
+                && (attn_w / 2).is_multiple_of(ofmt.col_multiple())
+                && gfmt == ufmt
+                && hp.n_ff.is_multiple_of(unit)
+                && hp.n_ff >= 2 * unit;
+            if can_mtp_tp2 {
+                let attn_h = attn_w / 2;
+                let h0 = ((hp.n_ff / 2) / unit) * unit;
+                let h1 = hp.n_ff - h0;
+                let bq = g.tensor_bytes(qt);
+                let bo = g.tensor_bytes(ot);
+                let (bg, bu, bd) = (g.tensor_bytes(tg), g.tensor_bytes(tu), g.tensor_bytes(td));
+                let qrb = qfmt.mat_bytes(1, e, 1);
+                let grb = gfmt.mat_bytes(1, e, 1);
+                let o0_raw = super::tp2::slice_cols(bo, ofmt, attn_w, &[(0, attn_h)]);
+                let o1_raw = super::tp2::slice_cols(bo, ofmt, attn_w, &[(attn_h, attn_w)]);
+                let d0_raw = super::tp2::slice_cols(bd, dfmt, hp.n_ff, &[(0, h0)]);
+                let d1_raw = super::tp2::slice_cols(bd, dfmt, hp.n_ff, &[(h0, hp.n_ff)]);
+                be.place_device(0).map_err(dev)?;
+                let eh_e_q = be.load_qmat(eh_fmt, &buf_e, e, e, 1, None).map_err(dev)?;
+                let q0 = be.load_qmat(qfmt, &bq[..2 * attn_h * qrb], 2 * attn_h, e, 1, None).map_err(dev)?;
+                let o0 = be.load_qmat(ofmt, &o0_raw, e, attn_h, 1, None).map_err(dev)?;
+                let glu0 = be.load_qmat_glu(gfmt, &bg[..h0 * grb], &bu[..h0 * grb], h0, e, 1).map_err(dev)?;
+                let down0 = be.load_qmat(dfmt, &d0_raw, e, h0, 1, None).map_err(dev)?;
+                be.place_device(1).map_err(dev)?;
+                let eh_h_q = be.load_qmat(eh_fmt, &buf_h, e, e, 1, None).map_err(dev)?;
+                let q1 = be.load_qmat(qfmt, &bq[2 * attn_h * qrb..], 2 * attn_h, e, 1, None).map_err(dev)?;
+                let o1 = be.load_qmat(ofmt, &o1_raw, e, attn_h, 1, None).map_err(dev)?;
+                let glu1 = be.load_qmat_glu(gfmt, &bg[h0 * grb..], &bu[h0 * grb..], h1, e, 1).map_err(dev)?;
+                let down1 = be.load_qmat(dfmt, &d1_raw, e, h1, 1, None).map_err(dev)?;
+                weights += (qt.nbytes + ot.nbytes + tg.nbytes + tu.nbytes + td.nbytes) as usize;
+                let kv_h = kv_w / 2;
+                let kv_half_bytes = (2 * n_ctx * kv_h * 2).max(4);
+                let kv_bufs = [be.alloc(kv_half_bytes).map_err(dev)?, be.alloc(kv_half_bytes).map_err(dev)?];
+                let k_cache = [kv_bufs[0].into(), kv_bufs[1].into()];
+                let v_cache = [kv_bufs[0].at(n_ctx * kv_h * 2), kv_bufs[1].at(n_ctx * kv_h * 2)];
+                // Placeholder views for `k`/`v`; populated below after uploading `kvb`.
+                tp2_mtp = Some(Box::new(MtpTp2 {
+                    eh_e: eh_e_q,
+                    eh_h: eh_h_q,
+                    q: [q0, q1],
+                    o: [o0, o1],
+                    glu: [glu0, glu1],
+                    down: [down0, down1],
+                    k: [k_cache[0], k_cache[1]],
+                    v: [v_cache[0], v_cache[1]],
+                    k_cache,
+                    v_cache,
+                    kv_bufs,
+                }));
+                (MtpMat::Q(eh_e_q), MtpMat::Q(eh_h_q), MtpMat::Q(q0), MtpMat::Q(o0), MtpGateUp::Glu(glu0), MtpMat::Q(down0), None)
             } else {
-                None
-            };
-            let (gate_up, down, half) = match split {
-                Some((glu_a, down_a, hf, bytes)) => {
-                    weights += bytes;
-                    (MtpGateUp::Glu(glu_a), MtpMat::Q(down_a), Some(hf))
-                }
-                None => {
-                    let (tg, gfmt) = q_tensor(&n("ffn_gate.weight"), e, hp.n_ff)?;
-                    let (tu, ufmt) = q_tensor(&n("ffn_up.weight"), e, hp.n_ff)?;
-                    let gate_up = if gfmt == ufmt {
-                        weights += (tg.nbytes + tu.nbytes) as usize;
-                        MtpGateUp::Glu(be.load_qmat_glu(gfmt, g.tensor_bytes(tg), g.tensor_bytes(tu), hp.n_ff, e, 1).map_err(dev)?)
-                    } else {
-                        let wg = load_q(be, &mut weights, &n("ffn_gate.weight"), e, hp.n_ff)?;
-                        let wu = load_q(be, &mut weights, &n("ffn_up.weight"), e, hp.n_ff)?;
-                        MtpGateUp::Split(wg, wu)
-                    };
-                    let down = load_q(be, &mut weights, &n("ffn_down.weight"), hp.n_ff, e)?;
-                    (gate_up, down, None)
-                }
-            };
-            (eh_e, eh_h, q, o, gate_up, down, half)
+                let eh_e = MtpMat::Q(be.load_qmat(eh_fmt, &buf_e, e, e, 1, None).map_err(dev)?);
+                let eh_h = MtpMat::Q(be.load_qmat(eh_fmt, &buf_h, e, e, 1, None).map_err(dev)?);
+                let q = load_q(be, &mut weights, &n("attn_q.weight"), e, 2 * attn_w)?;
+                let o = load_q(be, &mut weights, &n("attn_output.weight"), attn_w, e)?;
+                let split = if be.devices() > 1 {
+                    super::load_ffn_split_raw(be, g, &n("ffn_gate.weight"), &n("ffn_up.weight"), &n("ffn_down.weight"), e, hp.n_ff, |be| {
+                        be.place_hint(hp.n_layer, hp.n_layer + 1)
+                    })?
+                } else {
+                    None
+                };
+                let (gate_up, down, half) = match split {
+                    Some((glu_a, down_a, hf, bytes)) => {
+                        weights += bytes;
+                        (MtpGateUp::Glu(glu_a), MtpMat::Q(down_a), Some(hf))
+                    }
+                    None => {
+                        let gate_up = if gfmt == ufmt {
+                            weights += (tg.nbytes + tu.nbytes) as usize;
+                            MtpGateUp::Glu(be.load_qmat_glu(gfmt, g.tensor_bytes(tg), g.tensor_bytes(tu), hp.n_ff, e, 1).map_err(dev)?)
+                        } else {
+                            let wg = load_q(be, &mut weights, &n("ffn_gate.weight"), e, hp.n_ff)?;
+                            let wu = load_q(be, &mut weights, &n("ffn_up.weight"), e, hp.n_ff)?;
+                            MtpGateUp::Split(wg, wu)
+                        };
+                        let down = load_q(be, &mut weights, &n("ffn_down.weight"), hp.n_ff, e)?;
+                        (gate_up, down, None)
+                    }
+                };
+                (eh_e, eh_h, q, o, gate_up, down, half)
+            }
         };
 
         // attn_k / attn_v: small, any dequantisable type, kept as f16
@@ -447,6 +530,11 @@ impl Mtp {
             be.upload(kvb.at(i * kv_w * e * 2), decodrs_gpu::host::u16_bytes(&h)).map_err(dev)?;
         }
         weights += 2 * kv_w * e * 2;
+        if let Some(mt) = tp2_mtp.as_mut() {
+            let kv_h = kv_w / 2;
+            mt.k = [kvb.into(), kvb.at(kv_h * e * 2)];
+            mt.v = [kvb.at(kv_w * e * 2), kvb.at((kv_w + kv_h) * e * 2)];
+        }
 
         let embed = match g.tensor(&n("nextn.embed_tokens.weight")) {
             Some(t) => t.clone(),
@@ -460,7 +548,12 @@ impl Mtp {
         if embed.dims != [e as u64, hp.n_vocab as u64] {
             return unsupported(format!("{}: dims {:?}", embed.name, embed.dims));
         }
-        let cache = be.alloc((2 * n_ctx * kv_w * 2).max(4)).map_err(dev)?;
+        let cache = if tp2_mtp.is_some() {
+            be.alloc(4).map_err(dev)?
+        } else {
+            be.alloc((2 * n_ctx * kv_w * 2).max(4)).map_err(dev)?
+        };
+        let v_cache_view = if tp2_mtp.is_some() { cache.into() } else { cache.at(n_ctx * kv_w * 2) };
         Ok((
             Mtp {
                 embed,
@@ -478,10 +571,11 @@ impl Mtp {
                 gate_up,
                 down,
                 half,
+                tp2: tp2_mtp,
                 k: kvb.into(),
                 v: kvb.at(kv_w * e * 2),
                 k_cache: cache.into(),
-                v_cache: cache.at(n_ctx * kv_w * 2),
+                v_cache: v_cache_view,
                 rows: 0,
                 ahead: None,
             },
@@ -833,6 +927,9 @@ impl<B: Backend> GpuModel<B> {
     /// `dec.logits` row 0, and with `keep_h` the head's final-normed hidden
     /// state in `dec.h` (what a chained draft step is fed).
     pub(super) fn mtp_rows(&mut self, tokens: &[u32], p0: usize, h: View, s: &MtpScratch, draft: bool, keep_h: bool) -> DevResult<()> {
+        if self.mtp.as_ref().is_some_and(|m| m.tp2.is_some()) && self.tp2.is_some() {
+            return self.mtp_rows_tp2(tokens, p0, Some(h), None, draft);
+        }
         let GpuModel { be, hp, gguf, rope, output, dec: d, mtp, prof, .. } = self;
         let m = mtp.as_ref().expect("caller checked");
         let n = tokens.len();
@@ -1006,6 +1103,9 @@ impl<B: Backend> GpuModel<B> {
     /// [`mtp_rows`](Self::mtp_rows) without the draft, for a chunk whose
     /// normed hidden input is already in `s.hn`. `s.a` may alias `s.hn`.
     fn mtp_rows_prenormed(&mut self, tokens: &[u32], p0: usize, s: &MtpScratch) -> DevResult<()> {
+        if self.mtp.as_ref().is_some_and(|m| m.tp2.is_some()) && self.tp2.is_some() {
+            return self.mtp_rows_tp2(tokens, p0, None, Some(s.hn), false);
+        }
         let GpuModel { be, hp, gguf, rope, mtp, prof, .. } = self;
         let m = mtp.as_ref().expect("caller checked");
         let n = tokens.len();
@@ -1029,6 +1129,128 @@ impl<B: Backend> GpuModel<B> {
             be.sync()?;
             p.add("mtp kv rows (prefill)");
         }
+        Ok(())
+    }
+
+    /// Symmetric 2-GPU TP=2 execution of the MTP draft head (`blk.64`):
+    /// runs `eh_e` (dev 0) || `eh_h` (dev 1), 50/50 split attention, 50/50
+    /// split FFN, and split LM head with zero cross-GPU copies of `d.h`.
+    /// When `prenormed_hn` is `Some`, reads it directly on device 1 without
+    /// touching `slots.h` (used by `mtp_after_chunk`).
+    fn mtp_rows_tp2(&mut self, tokens: &[u32], p0: usize, h_raw: Option<View>, prenormed_hn: Option<View>, draft: bool) -> DevResult<()> {
+        let GpuModel { be, hp, gguf, rope, output, dec: d, mtp, prof, slots: s0, tp2, .. } = self;
+        let m = mtp.as_ref().expect("caller checked");
+        let mt = m.tp2.as_ref().expect("caller checked");
+        let s1 = &tp2.as_ref().expect("caller checked").slots1;
+        let n = tokens.len();
+        let e = hp.n_embd;
+        let eps = hp.f_norm_rms_eps;
+        let (kv_h, hd, nh_h, nkv_h) = (hp.n_embd_kv() / 2, hp.n_embd_head_k, hp.n_head / 2, hp.n_head_kv / 2);
+        let mut r = Run { be, prof: prof.as_mut(), trace: None, n };
+        if let Some(p) = r.prof.as_deref_mut() {
+            r.be.sync()?;
+            p.last = Some(Instant::now());
+        }
+
+        // ---- eh_proj: `eh_e @ enorm(emb)` on dev 0 || `eh_h @ hnorm(h)` on dev 1
+        let emb = host_rows(gguf, &m.embed, tokens)?;
+        r.be.zero(s0.x, n * e * 4)?;
+        r.be.on_device(Some(0))?;
+        r.be.upload_f32(s0.t, &emb)?;
+        r.be.norm(NormKind::Rms, s0.t, e, s0.t, n, e, Some(m.enorm), eps)?;
+        r.be.linear_q(&mt.eh_e, s0.t, s0.a0, n)?;
+        r.be.on_device(Some(1))?;
+        let hn_v = match prenormed_hn {
+            Some(hn) => hn,
+            None => {
+                r.be.norm(NormKind::Rms, h_raw.unwrap(), e, s1.h, n, e, Some(m.hnorm), eps)?;
+                s1.h
+            }
+        };
+        r.be.linear_q(&mt.eh_h, hn_v, s1.t, n)?;
+        r.be.on_device(None)?;
+        r.be.all_reduce_add(s0.a0, s1.t, s0.x, n * e)?;
+        r.tick("mtp tp2 eh_proj")?;
+
+        // ---- KV rows (both GPUs concurrently, `n` rows)
+        let row = p0 * kv_h * 2;
+        let cs = rope.at_f32(p0 * hp.n_rot);
+        let kv_views = [(s0.t, s0.a1, s0.a4, s0.a5), (s1.h, s1.a1, s1.a4, s1.a5)];
+        for (dev_idx, &(a_v, k_v, kn_v, v_v)) in kv_views.iter().enumerate() {
+            r.be.on_device(Some(dev_idx))?;
+            r.be.norm(NormKind::Rms, s0.x, e, a_v, n, e, Some(m.attn_norm), eps)?;
+            r.be.linear_dense(mt.k[dev_idx], DType::F16, kv_h, e, a_v, k_v, n)?;
+            r.be.linear_dense(mt.v[dev_idx], DType::F16, kv_h, e, a_v, v_v, n)?;
+            r.be.norm(NormKind::Rms, k_v, hd, kn_v, n * nkv_h, hd, Some(m.k_norm), eps)?;
+            r.be.rope(kn_v, cs, n, nkv_h, hd, hp.n_rot)?;
+            r.be.store_f16(kn_v, View { buf: mt.k_cache[dev_idx].buf, off: mt.k_cache[dev_idx].off + row }, n * kv_h)?;
+            r.be.store_f16(v_v, View { buf: mt.v_cache[dev_idx].buf, off: mt.v_cache[dev_idx].off + row }, n * kv_h)?;
+        }
+        r.be.on_device(None)?;
+        r.tick("mtp tp2 kv")?;
+        if !draft {
+            return Ok(());
+        }
+
+        // ---- attention Q + O (last row only, both GPUs concurrently)
+        let p = p0 + n - 1;
+        let x_last = s0.x.add_f32((n - 1) * e);
+        let a_last = [s0.t.add_f32((n - 1) * e), s1.h.add_f32((n - 1) * e)];
+        let qo_views = [(s0.a0, s0.a2, s0.a3, s0.t), (s1.a0, s1.a2, s1.a3, s1.t)];
+        let cs_p = rope.at_f32(p * hp.n_rot);
+        for (dev_idx, &(qf_v, qn_v, ao_v, t_v)) in qo_views.iter().enumerate() {
+            r.be.on_device(Some(dev_idx))?;
+            r.be.linear_q(&mt.q[dev_idx], a_last[dev_idx], qf_v, 1)?;
+            r.be.norm(NormKind::Rms, qf_v, 2 * hd, qn_v, nh_h, hd, Some(m.q_norm), eps)?;
+            r.be.rope(qn_v, cs_p, 1, nh_h, hd, hp.n_rot)?;
+            r.be.attention_pair(&AttnArgs {
+                q: qn_v,
+                k_cache: mt.k_cache[dev_idx],
+                v_cache: mt.v_cache[dev_idx],
+                out: ao_v,
+                n_tok: 1,
+                n_kv: p + 1,
+                n_head: nh_h,
+                n_head_kv: nkv_h,
+                hd,
+                scale: 1.0 / (hd as f32).sqrt(),
+            })?;
+            r.be.sigmoid_mul(qf_v.add_f32(hd), 2 * hd, ao_v, ao_v, nh_h, hd)?;
+            r.be.linear_q(&mt.o[dev_idx], ao_v, t_v, 1)?;
+        }
+        r.be.on_device(None)?;
+        r.be.all_reduce_add(s0.t, s1.t, x_last, e)?;
+        r.tick("mtp tp2 attn")?;
+
+        // ---- FFN (both GPUs concurrently, exact 50/50)
+        let ffn_views = [(s0.xh, s0.up, s0.t), (s1.h, s1.up, s1.t)];
+        for (dev_idx, &(h_v, up_v, t_v)) in ffn_views.iter().enumerate() {
+            r.be.on_device(Some(dev_idx))?;
+            r.be.norm(NormKind::Rms, x_last, e, h_v, 1, e, Some(m.post_norm), eps)?;
+            r.be.linear_q_glu(&mt.glu[dev_idx], h_v, up_v, 1)?;
+            r.be.linear_q(&mt.down[dev_idx], up_v, t_v, 1)?;
+        }
+        r.be.on_device(None)?;
+        r.be.all_reduce_add(s0.t, s1.t, x_last, e)?;
+        r.tick("mtp tp2 ffn")?;
+
+        // ---- head_norm + LM head (`d.h` stays on dev 1 for `keep_h`)
+        r.be.on_device(Some(1))?;
+        r.be.norm(NormKind::Rms, x_last, e, d.h, 1, e, Some(m.head_norm), eps)?;
+        match &output.mat {
+            StackW::Split([wa, wb]) => {
+                r.be.on_device(Some(0))?;
+                r.be.norm(NormKind::Rms, x_last, e, s0.t, 1, e, Some(m.head_norm), eps)?;
+                r.be.on_device(None)?;
+                let ops = [QLinear { w: *wb, x: s0.t, y: d.logits.add_f32(wa.rows) }, QLinear { w: *wa, x: d.h, y: d.logits }];
+                r.be.linear_q_many(&ops, 1)?;
+            }
+            _ => {
+                r.be.on_device(None)?;
+                output.apply(r.be, d.h, d.logits, 1)?;
+            }
+        }
+        r.tick("mtp tp2 lm_head")?;
         Ok(())
     }
 

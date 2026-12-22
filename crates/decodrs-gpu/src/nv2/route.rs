@@ -85,7 +85,7 @@ impl Nv2Backend {
         Ok(i)
     }
 
-    fn check(&self, v: View, bytes: usize) -> Result<()> {
+    pub(crate) fn check(&self, v: View, bytes: usize) -> Result<()> {
         let e = self.entry(v.buf)?;
         let end = v.off.checked_add(bytes).ok_or_else(|| {
             shape(format!("{} bytes at offset {} overflow buffer bounds", bytes, v.off))
@@ -199,6 +199,9 @@ impl Nv2Backend {
 
     /// Copy `[lo, hi)` of a mirrored buffer from device `from` to device `to`.
     fn peer_copy(&mut self, b: Buf, lo: usize, hi: usize, from: usize, to: usize) -> Result<()> {
+        if self.pending_mapped_ar {
+            self.flush_both()?;
+        }
         let src = self.inner(b, from)?;
         let dst = self.inner(b, to)?;
         if self.async_copy {
@@ -278,11 +281,15 @@ impl Nv2Backend {
 
     /// Wait for both devices; afterwards no queued copy is outstanding.
     pub(crate) fn drain(&mut self) -> Result<()> {
+        if self.pending_mapped_ar {
+            self.flush_both()?;
+        }
         self.nv[0].sync()?;
         self.nv[1].sync()?;
         // a queue may have been waiting for the other one
         self.nv[0].sync()?;
         self.busy.clear();
+        self.ar_host_free = [0, 0];
         self.nv[0].reset_events();
         self.nv[1].reset_events();
         Ok(())

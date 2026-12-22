@@ -57,8 +57,7 @@ impl Nv2Backend {
         // flush any deferred pass-replay queues now so both GPUs execute
         // concurrently instead of the second waiting until the first syncs.
         if both {
-            self.nv[0].flush_deferred()?;
-            self.nv[1].flush_deferred()?;
+            self.flush_both()?;
         }
         Ok(())
     }

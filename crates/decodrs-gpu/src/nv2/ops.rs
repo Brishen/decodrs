@@ -18,6 +18,9 @@ impl Backend for Nv2Backend {
     }
 
     fn free(&mut self, buf: Buf) -> Result<()> {
+        if self.pending_mapped_ar {
+            self.flush_both()?;
+        }
         if self.busy.iter().any(|x| x.1 == buf.0) {
             self.drain()?;
         }
@@ -42,10 +45,13 @@ impl Backend for Nv2Backend {
         if data.is_empty() {
             return Ok(());
         }
+        if self.pending_mapped_ar {
+            self.flush_both()?;
+        }
         // a one-device buffer (weights, placed pools) on its device; else where
         // this upload was read first the last time, else the first device
         let home = self.entry(dst.buf)?.home;
-        let d = home.unwrap_or_else(|| self.affinity.get(&(dst.buf.0, dst.off)).copied().unwrap_or(0));
+        let d = home.or(self.hint).unwrap_or_else(|| self.affinity.get(&(dst.buf.0, dst.off)).copied().unwrap_or(0));
         let was_param = self.entry(dst.buf)?.param;
         self.taint = None;
         let v = self.wr(d, dst, data.len())?;
@@ -57,6 +63,9 @@ impl Backend for Nv2Backend {
     }
 
     fn download(&mut self, src: View, out: &mut [u8]) -> Result<()> {
+        if self.pending_mapped_ar {
+            self.flush_both()?;
+        }
         for (s, t, d) in self.sources(src, out.len())? {
             let i = self.entry(src.buf)?.inner[d];
             match i {
@@ -78,6 +87,9 @@ impl Backend for Nv2Backend {
     fn zero(&mut self, dst: View, bytes: usize) -> Result<()> {
         if bytes == 0 {
             return Ok(());
+        }
+        if self.pending_mapped_ar {
+            self.flush_both()?;
         }
         // on every device that has the buffer; elsewhere it is born zeroed
         for d in 0..2 {
@@ -123,12 +135,32 @@ impl Backend for Nv2Backend {
         Ok(())
     }
 
+    fn place_device(&mut self, d: usize) -> Result<()> {
+        if d >= 2 {
+            return Err(crate::Error::Shape(format!("nv2: no device {d}")));
+        }
+        self.place = d;
+        Ok(())
+    }
+
     fn replicas(&self) -> usize {
         1 + self.opts.replicate as usize
     }
 
     fn on_replica(&mut self, r: Option<usize>) -> Result<()> {
         self.on_replica_impl(r)
+    }
+
+    fn on_device(&mut self, d: Option<usize>) -> Result<()> {
+        self.on_device_impl(d)
+    }
+
+    fn mirror(&mut self, v: View, bytes: usize) -> Result<()> {
+        self.mirror_impl(v, bytes)
+    }
+
+    fn all_reduce_add(&mut self, t0: View, t1: View, x: View, n: usize) -> Result<()> {
+        self.all_reduce_add_impl(t0, t1, x, n)
     }
 
     fn fetch(&mut self, v: View, bytes: usize) -> Result<()> {
@@ -377,6 +409,9 @@ impl Backend for Nv2Backend {
     }
 
     fn set_pass_replay_paused(&mut self, paused: bool) -> Result<()> {
+        if self.pending_mapped_ar {
+            self.flush_both()?;
+        }
         for nv in &mut self.nv {
             nv.set_pass_replay_paused(paused)?;
         }
@@ -420,6 +455,9 @@ impl Backend for Nv2Backend {
     }
 
     fn top_candidates(&mut self, x: View, n: usize, k: usize) -> Result<Vec<(u32, f32)>> {
+        if self.pending_mapped_ar {
+            self.flush_both()?;
+        }
         let d = self.pick(x)?;
         let x = self.rd(d, x, n * 4)?;
         // Flush the peer's deferred launches before blocking on device `d` so
@@ -433,6 +471,9 @@ impl Backend for Nv2Backend {
         if n_rows == 0 {
             return Ok(Vec::new());
         }
+        if self.pending_mapped_ar {
+            self.flush_both()?;
+        }
         let d = self.pick(x)?;
         let x = self.rd(d, x, n * n_rows * 4)?;
         self.nv[d ^ 1].flush_deferred()?;
@@ -441,6 +482,9 @@ impl Backend for Nv2Backend {
     }
 
     fn argmax(&mut self, x: View, n: usize) -> Result<u32> {
+        if self.pending_mapped_ar {
+            self.flush_both()?;
+        }
         let d = self.pick(x)?;
         let x = self.rd(d, x, n * 4)?;
         self.nv[d ^ 1].flush_deferred()?;
@@ -451,6 +495,9 @@ impl Backend for Nv2Backend {
     fn argmax_rows(&mut self, x: View, n: usize, n_rows: usize) -> Result<Vec<u32>> {
         if n_rows == 0 {
             return Ok(Vec::new());
+        }
+        if self.pending_mapped_ar {
+            self.flush_both()?;
         }
         let d = self.pick(x)?;
         let x = self.rd(d, x, n * n_rows * 4)?;

@@ -65,7 +65,7 @@ pub struct Replay {
     /// `DECODRS_PASS_REPLAY_LOG=n`: the counts on stderr every `n` flushes
     log_every: u64,
     /// launches go out directly for now (`NvBackend::set_pass_replay_paused`)
-    paused: bool,
+    pub(crate) paused: bool,
     /// flushes of a sequence before it gets a graph (`DECODRS_PASS_REPLAY_SEEN`, else [`SEEN_BEFORE_GRAPH`])
     seen_before: u32,
     pub stats: ReplayStats,

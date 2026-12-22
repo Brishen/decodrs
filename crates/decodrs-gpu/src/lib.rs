@@ -445,6 +445,13 @@ pub trait Backend {
         Ok(())
     }
 
+    /// Place subsequently loaded weights on a specific device `d` (`< devices()`).
+    /// A no-op for single-device backends.
+    fn place_device(&mut self, d: usize) -> Result<()> {
+        let _ = d;
+        Ok(())
+    }
+
     /// How many devices hold a full copy of the PTQ1_0 weights, so that ops
     /// can be steered to any of them with [`Backend::on_replica`]. 1 unless
     /// the backend spans devices and was asked to replicate.
@@ -458,6 +465,36 @@ pub trait Backend {
     fn on_replica(&mut self, r: Option<usize>) -> Result<()> {
         let _ = r;
         Ok(())
+    }
+
+    /// Steer device-agnostic ops (norms, RoPE, attention, recurrence, etc.)
+    /// to device `d` (`< devices()`), or let the backend choose with `None`.
+    /// Unlike [`Backend::on_replica`], this works even when weights are
+    /// sharded rather than replicated (symmetric tensor parallelism).
+    /// A no-op for single-device backends.
+    fn on_device(&mut self, d: Option<usize>) -> Result<()> {
+        let _ = d;
+        Ok(())
+    }
+
+    /// Ensure `bytes` at `v` are current on every device of a multi-device
+    /// backend (e.g. mirroring the initial residual stream before a
+    /// tensor-parallel forward pass). A no-op for single-device backends.
+    fn mirror(&mut self, v: View, bytes: usize) -> Result<()> {
+        let _ = (v, bytes);
+        Ok(())
+    }
+
+    /// Tensor-parallel all-reduce + residual add: `x[i] = (t0[i] + t1[i]) + x[i]`
+    /// for `n` f32 elements, where `t0` holds device 0's partial sum and `t1`
+    /// holds device 1's partial sum, leaving `x` identical and current on
+    /// every device.
+    fn all_reduce_add(&mut self, t0: View, t1: View, x: View, n: usize) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        self.add(t0, t1, t0, n)?;
+        self.add(t0, x, x, n)
     }
 
     /// Bring `bytes` at `v` to the replica set with

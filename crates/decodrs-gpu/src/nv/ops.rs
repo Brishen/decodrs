@@ -35,6 +35,69 @@ impl NvBackend {
     }
 }
 
+impl NvBackend {
+    /// `y[i] = (a[i] + b[i]) + c[i]` in one launch.
+    pub(crate) fn add3(&mut self, a: View, b: View, c: View, y: View, n: usize) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        self.enter()?;
+        let args = [
+            Arg::Ptr(self.ptr_f32(a, n)?),
+            Arg::Ptr(self.ptr_f32(b, n)?),
+            Arg::Ptr(self.ptr_f32(c, n)?),
+            Arg::Ptr(self.ptr_f32(y, n)?),
+            Arg::U32(n as u32),
+        ];
+        self.launch_1d("add3_f32", n, 256, &args)
+    }
+
+    /// `x[i] = ((f32)a_f16[i] + (f32)b_f16[i]) + x[i]` in one launch.
+    pub(crate) fn add3_f16_f32(&mut self, a_f16: View, b_f16: View, x: View, n: usize) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        self.enter()?;
+        let args = [
+            Arg::Ptr(self.ptr(a_f16, n * 2)?),
+            Arg::Ptr(self.ptr(b_f16, n * 2)?),
+            Arg::Ptr(self.ptr_f32(x, n)?),
+            Arg::U32(n as u32),
+        ];
+        self.launch_1d("add3_f16_f32", n, 256, &args)
+    }
+
+    /// Single-CTA (1024 threads) zero-copy PCIe all-reduce + residual add
+    /// (`x = (t_local + peer) + x`) through device-mapped pinned host memory.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn all_reduce_add_mapped(
+        &mut self,
+        t_local: u64,
+        x: u64,
+        my_buf: u64,
+        peer_buf: u64,
+        my_flag: u64,
+        peer_flag: u64,
+        seq: u32,
+        n4: usize,
+        f16: bool,
+    ) -> Result<()> {
+        self.enter()?;
+        let args = [
+            Arg::Ptr(t_local),
+            Arg::Ptr(x),
+            Arg::Ptr(my_buf),
+            Arg::Ptr(peer_buf),
+            Arg::Ptr(my_flag),
+            Arg::Ptr(peer_flag),
+            Arg::U32(seq),
+            Arg::U32(n4 as u32),
+        ];
+        let name = if f16 { "all_reduce_add_mapped_f16" } else { "all_reduce_add_mapped" };
+        self.launch(name, (1, 1), 1024, 0, &args)
+    }
+}
+
 impl Backend for NvBackend {
     fn name(&self) -> &'static str {
         "nv"
@@ -96,8 +159,9 @@ impl Backend for NvBackend {
     fn sync(&mut self) -> Result<()> {
         self.enter()?;
         cu!(self, (self.cu.ctx_synchronize)());
-        // nothing queued reads the staging ring any more
+        // nothing queued reads the staging ring or retired scratch any more
         self.stage.reset();
+        self.free_retired_scratch();
         Ok(())
     }
 
@@ -457,6 +521,10 @@ impl Backend for NvBackend {
         self.enter()?;
         let args = [Arg::Ptr(self.ptr_f32(a, n)?), Arg::Ptr(self.ptr_f32(b, n)?), Arg::Ptr(self.ptr_f32(y, n)?), Arg::U32(n as u32)];
         self.launch_1d("add_f32", n, 256, &args)
+    }
+
+    fn all_reduce_add(&mut self, t0: View, t1: View, x: View, n: usize) -> Result<()> {
+        self.add3(t0, t1, x, x, n)
     }
 
     fn silu_mul(&mut self, gate: View, x: View, y: View, n: usize) -> Result<()> {

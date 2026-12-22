@@ -977,3 +977,157 @@ fn kquant_mtp_speculative_equals_plain() {
         Be::Nv2 => kspec_equals_plain(&|| Nv2Backend::new().unwrap(), what, 2e-2),
     });
 }
+
+/// Synthetic Q5_K/Q6_K model sized to trigger symmetric 2-GPU TP=2
+/// (`nk=8, nv=24 (rep=3), d=64 -> nk/2 * d = 256`; `nh=8, nkv=2, hd=64 -> nh/2 * hd = 256`;
+/// `n_ff=512 = 2 * 256`).
+fn tp2_kquant_model(seed: u64) -> TempModel {
+    const TE: usize = 256;
+    const TFF: usize = 512;
+    const TNH: usize = 8;
+    const TNKV: usize = 2;
+    const THD: usize = 64;
+    const TATTN: usize = TNH * THD;
+    const TKV: usize = TNKV * THD;
+    const TGNK: usize = 8;
+    const TGNV: usize = 24;
+    const TGD: usize = 64;
+    const TVAL: usize = TGNV * TGD;
+    const TCONV: usize = 2 * TGNK * TGD + TVAL;
+    const TVOCAB: usize = 128;
+    const TLAYERS: usize = 4;
+
+    let mut rng = Rng(seed);
+    let mut b = Builder::default();
+    let u = |b: &mut Builder, k: &str, v: usize| b.kv(&format!("qwen35.{k}"), Kv::U32(v as u32));
+    b.kv("general.architecture", Kv::Str("qwen35".into()));
+    u(&mut b, "context_length", 128);
+    u(&mut b, "embedding_length", TE);
+    u(&mut b, "block_count", TLAYERS + 1);
+    u(&mut b, "nextn_predict_layers", 1);
+    u(&mut b, "feed_forward_length", TFF);
+    u(&mut b, "attention.head_count", TNH);
+    u(&mut b, "attention.head_count_kv", TNKV);
+    u(&mut b, "attention.key_length", THD);
+    u(&mut b, "attention.value_length", THD);
+    u(&mut b, "rope.dimension_count", 16);
+    u(&mut b, "ssm.conv_kernel", 4);
+    u(&mut b, "ssm.state_size", TGD);
+    u(&mut b, "ssm.group_count", TGNK);
+    u(&mut b, "ssm.time_step_rank", TGNV);
+    u(&mut b, "ssm.inner_size", TVAL);
+    u(&mut b, "full_attention_interval", 4);
+    b.kv("qwen35.rope.dimension_sections", Kv::I32Arr(vec![3, 3, 2, 0]));
+    b.kv("qwen35.rope.freq_base", Kv::F32(10000.0));
+    b.kv("qwen35.attention.layer_norm_rms_epsilon", Kv::F32(1e-6));
+    b.kv("tokenizer.ggml.add_bos_token", Kv::Bool(false));
+
+    let gain = |rng: &mut Rng, n: usize| -> Vec<f32> { (0..n).map(|_| 1.0 + 0.3 * rng.uniform()).collect() };
+    q5_k(&mut b, "token_embd.weight", TE, TVOCAB, &mut rng);
+    q6k(&mut b, "output.weight", TE, TVOCAB, &mut rng);
+    b.f32_tensor("output_norm.weight", &[TE], &gain(&mut rng, TE));
+    for il in 0..TLAYERS {
+        let n = |s: &str| format!("blk.{il}.{s}");
+        if (il + 1) % 4 == 0 {
+            q5_k(&mut b, &n("attn_q.weight"), TE, 2 * TATTN, &mut rng);
+            q5_k(&mut b, &n("attn_k.weight"), TE, TKV, &mut rng);
+            q6k(&mut b, &n("attn_v.weight"), TE, TKV, &mut rng);
+            q5_k(&mut b, &n("attn_output.weight"), TATTN, TE, &mut rng);
+            b.f32_tensor(&n("attn_q_norm.weight"), &[THD], &gain(&mut rng, THD));
+            b.f32_tensor(&n("attn_k_norm.weight"), &[THD], &gain(&mut rng, THD));
+        } else {
+            q5_k(&mut b, &n("attn_qkv.weight"), TE, TCONV, &mut rng);
+            q5_k(&mut b, &n("attn_gate.weight"), TE, TVAL, &mut rng);
+            q5_k(&mut b, &n("ssm_out.weight"), TVAL, TE, &mut rng);
+            q5_k(&mut b, &n("ssm_alpha.weight"), TE, TGNV, &mut rng);
+            q5_k(&mut b, &n("ssm_beta.weight"), TE, TGNV, &mut rng);
+            b.f32_tensor(&n("ssm_conv1d.weight"), &[4, TCONV], &rng.vec(4 * TCONV, 0.7));
+            b.f32_tensor(&n("ssm_dt.bias"), &[TGNV], &rng.vec(TGNV, 1.0));
+            let a: Vec<f32> = (0..TGNV).map(|_| -(0.2 + rng.uniform().abs())).collect();
+            b.f32_tensor(&n("ssm_a"), &[TGNV], &a);
+            b.f32_tensor(&n("ssm_norm.weight"), &[TGD], &gain(&mut rng, TGD));
+        }
+        q5_k(&mut b, &n("ffn_gate.weight"), TE, TFF, &mut rng);
+        q5_k(&mut b, &n("ffn_up.weight"), TE, TFF, &mut rng);
+        q6k(&mut b, &n("ffn_down.weight"), TFF, TE, &mut rng);
+        b.f32_tensor(&n("attn_norm.weight"), &[TE], &gain(&mut rng, TE));
+        b.f32_tensor(&n("post_attention_norm.weight"), &[TE], &gain(&mut rng, TE));
+    }
+    // MTP draft block (shares token_embd.weight)
+    let n = |s: &str| format!("blk.{TLAYERS}.{s}");
+    q5_k(&mut b, &n("nextn.eh_proj.weight"), 2 * TE, TE, &mut rng);
+    q5_k(&mut b, &n("attn_q.weight"), TE, 2 * TATTN, &mut rng);
+    q5_k(&mut b, &n("attn_output.weight"), TATTN, TE, &mut rng);
+    q5_k(&mut b, &n("ffn_gate.weight"), TE, TFF, &mut rng);
+    q5_k(&mut b, &n("ffn_up.weight"), TE, TFF, &mut rng);
+    q6k(&mut b, &n("ffn_down.weight"), TFF, TE, &mut rng);
+    q5_k(&mut b, &n("attn_k.weight"), TE, TKV, &mut rng);
+    q6k(&mut b, &n("attn_v.weight"), TE, TKV, &mut rng);
+    for s in ["attn_norm.weight", "post_attention_norm.weight", "nextn.enorm.weight", "nextn.hnorm.weight", "nextn.shared_head_norm.weight"] {
+        b.f32_tensor(&n(s), &[TE], &gain(&mut rng, TE));
+    }
+    b.f32_tensor(&n("attn_q_norm.weight"), &[THD], &gain(&mut rng, THD));
+    b.f32_tensor(&n("attn_k_norm.weight"), &[THD], &gain(&mut rng, THD));
+    TempModel(b.write(&format!("tp2-kquant-{seed}")))
+}
+
+#[test]
+fn tp2_kquant_matches_single_gpu_and_cpu() {
+    use decodrs_api::Forward;
+    let Some(nv2) = Nv2Backend::try_new() else { return };
+    let nv1 = NvBackend::new().unwrap();
+    let file = tp2_kquant_model(77);
+    let opts = GpuOptions { chunk: 16, ..GpuOptions::new(64) };
+    let mut m1 = GpuModel::load_with(&file.0, nv1, opts.clone()).unwrap();
+    let mut m2 = GpuModel::load_with(&file.0, nv2, opts).unwrap();
+    let cpu = CpuModel::load(&file.0).unwrap();
+    let mut cst = cpu.new_state();
+
+    let check_close = |what: &str, a: &[f32], b: &[f32], tol: f32| {
+        assert_eq!(a.len(), b.len(), "{what}: len mismatch");
+        let max = a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+        assert!(max <= tol, "{what}: max diff {max:.4e} > {tol:.4e}");
+    };
+
+    let dense = |l: decodrs_api::Logits| match l {
+        decodrs_api::Logits::Dense(v) => v,
+        decodrs_api::Logits::Sparse(_) => panic!("expected dense logits"),
+    };
+
+    // Prefill + decode steps
+    let prompt: Vec<u32> = (0..10).map(|i| (i * 11 + 3) % 128).collect();
+    let l_cpu = cpu.eval(&mut cst, &prompt);
+    let l1 = Forward::eval(&mut m1, &prompt).unwrap();
+    let l2 = Forward::eval(&mut m2, &prompt).unwrap();
+    check_close("tp2 vs nv1 prefill", &l2, &l1, 5e-3);
+    check_close("tp2 vs cpu prefill", &l2, &l_cpu, 5e-2);
+
+    // Snapshot before stepping
+    let snap2 = Forward::snapshot(&mut m2).unwrap();
+    let mut step_want = Vec::new();
+    for step in 0..8 {
+        let tok = ((step * 17 + 5) % 128) as u32;
+        let lc = cpu.eval(&mut cst, &[tok]);
+        let g1 = Forward::eval(&mut m1, &[tok]).unwrap();
+        let g2 = Forward::eval(&mut m2, &[tok]).unwrap();
+        check_close(&format!("tp2 vs nv1 decode {step}"), &g2, &g1, 5e-3);
+        check_close(&format!("tp2 vs cpu decode {step}"), &g2, &lc, 5e-2);
+        step_want.push((tok, g1));
+    }
+
+    // Restore snapshot and replay via KSpec multi-draft speculation!
+    Forward::restore(&mut m2, snap2).unwrap();
+    let drafts = Forward::draft_n(&mut m2, step_want[0].0, 3).unwrap();
+    assert_eq!(drafts.len(), 3);
+    let chain = [step_want[1].0, step_want[2].0, (step_want[3].0 + 1) % 128];
+    let l0 = dense(Forward::eval_drafts_k(&mut m2, step_want[0].0, &chain, 0).unwrap());
+    check_close("tp2 kspec tok 0", &l0, &step_want[0].1, 2e-2);
+    let l1a = dense(Forward::accept_draft_k(&mut m2, 0).unwrap());
+    check_close("tp2 kspec accept 0", &l1a, &step_want[1].1, 2e-2);
+    let l2a = dense(Forward::accept_draft_k(&mut m2, 0).unwrap());
+    check_close("tp2 kspec accept 1", &l2a, &step_want[2].1, 2e-2);
+    Forward::reject_draft(&mut m2);
+    let l3 = Forward::eval(&mut m2, &[step_want[3].0]).unwrap();
+    check_close("tp2 kspec after reject", &l3, &step_want[3].1, 2e-2);
+    Forward::drop_snapshot(&mut m2, snap2);
+}
